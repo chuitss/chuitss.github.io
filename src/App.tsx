@@ -107,7 +107,7 @@ export default function App() {
             }}
             className="font-display text-lg font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0"
           >
-            Nexus Hub
+            chuits hub
           </a>
 
           {/* Zone 2: Primary Navigation Links */}
