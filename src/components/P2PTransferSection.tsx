@@ -34,7 +34,6 @@ import {
   IncomingFileAssembler,
   PeerDevice,
   ReceivedFileResult,
-  sanitizeRoomCode,
   sanitizeShortCode,
   sliceBufferIntoChunks,
   TransferStatus,
@@ -96,11 +95,33 @@ function getInitialDeviceName(platform: string): string {
   return `${platform} · ${suffix}`;
 }
 
-function getInitialRoomCode(): string {
-  const params = new URLSearchParams(window.location.search);
-  const fromQuery = params.get('room');
-  if (fromQuery) return sanitizeRoomCode(fromQuery);
-  return sanitizeRoomCode(localStorage.getItem('nexus_p2p_room') || 'home-lan');
+const DEFAULT_LAN_CHANNEL = 'chuits-local';
+
+async function detectLanChannel(): Promise<string> {
+  const cached = sessionStorage.getItem('chuits_lan_channel');
+  if (cached) return cached;
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1200);
+    const res = await fetch('https://api.ipify.org?format=json', {
+      signal: controller.signal,
+    });
+    window.clearTimeout(timer);
+    if (res.ok) {
+      const data = (await res.json()) as { ip?: string };
+      if (data.ip && typeof data.ip === 'string') {
+        const safe = data.ip.replace(/[^a-z0-9]/gi, '').slice(0, 24);
+        if (safe) {
+          const channel = `lan-${safe}`;
+          sessionStorage.setItem('chuits_lan_channel', channel);
+          return channel;
+        }
+      }
+    }
+  } catch {
+    // Fallback to default local discovery channel
+  }
+  return DEFAULT_LAN_CHANNEL;
 }
 
 function getInitialConnectTarget(): string {
@@ -126,8 +147,9 @@ export const P2PTransferSection: React.FC = () => {
   const [deviceName, setDeviceName] = useState<string>(() =>
     getInitialDeviceName(platform)
   );
-  const [roomInput, setRoomInput] = useState<string>(() => getInitialRoomCode());
-  const [activeRoom, setActiveRoom] = useState<string>(() => getInitialRoomCode());
+  const [lanChannel, setLanChannel] = useState<string | null>(() =>
+    sessionStorage.getItem('chuits_lan_channel')
+  );
   const [brokerStatus, setBrokerStatus] = useState<BrokerStatus>('connecting');
   const [roomPeers, setRoomPeers] = useState<PeerDevice[]>([]);
   const [directPeers, setDirectPeers] = useState<PeerDevice[]>([]);
@@ -792,8 +814,8 @@ export const P2PTransferSection: React.FC = () => {
 
   // Generate QR SVG for 1-step direct connection
   const connectUrl = useMemo(
-    () => buildConnectUrl(window.location.href, shortCode, activeRoom),
-    [shortCode, activeRoom]
+    () => buildConnectUrl(window.location.href, shortCode),
+    [shortCode]
   );
 
   useEffect(() => {
@@ -807,13 +829,25 @@ export const P2PTransferSection: React.FC = () => {
       .catch(() => {});
   }, [connectUrl, showQrBox]);
 
-  // Initialize room discovery signaling client
   useEffect(() => {
+    if (lanChannel) return;
+    let active = true;
+    detectLanChannel().then((ch) => {
+      if (active) setLanChannel(ch);
+    });
+    return () => {
+      active = false;
+    };
+  }, [lanChannel]);
+
+  // Initialize silent LAN/browser discovery signaling client
+  useEffect(() => {
+    if (!lanChannel) return;
     setRoomPeers([]);
     setSelectedPeerId(null);
 
     const client = new P2PSignalingClient({
-      roomCode: activeRoom,
+      roomCode: lanChannel,
       deviceId,
       deviceName,
       platform,
@@ -1000,7 +1034,7 @@ export const P2PTransferSection: React.FC = () => {
       signalingRef.current = null;
     };
   }, [
-    activeRoom,
+    lanChannel,
     cleanupPeerConnection,
     deviceId,
     initialConnectTarget,
@@ -1016,14 +1050,6 @@ export const P2PTransferSection: React.FC = () => {
     signalingRef.current?.updateDeviceName(cleanName);
     directClientRef.current?.updateName(cleanName);
   }, [deviceName, platform]);
-
-  const handleApplyRoom = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = sanitizeRoomCode(roomInput);
-    setRoomInput(cleaned);
-    localStorage.setItem('nexus_p2p_room', cleaned);
-    setActiveRoom(cleaned);
-  };
 
   const handleConnectByCode = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1197,19 +1223,14 @@ export const P2PTransferSection: React.FC = () => {
 
   return (
     <section aria-labelledby="p2p-heading" className="space-y-6">
-      <div className="flex flex-col gap-4 border-b border-white/[0.08] pb-6 md:flex-row md:items-end md:justify-between">
-        <div className="space-y-1.5">
-          <h1
-            id="p2p-heading"
-            className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
-            style={{ textWrap: 'balance' }}
-          >
-            Передача файлов
-          </h1>
-          <p className="max-w-2xl text-sm text-[#94A3B8]">
-            Выберите устройство в комнате или подключитесь напрямую в 1 шаг по 4-значному коду или QR.
-          </p>
-        </div>
+      <div className="flex flex-col gap-3 border-b border-white/[0.08] pb-5 sm:flex-row sm:items-center sm:justify-between">
+        <h1
+          id="p2p-heading"
+          className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
+          style={{ textWrap: 'balance' }}
+        >
+          Передача файлов
+        </h1>
 
         <div className="flex items-center gap-2 text-xs text-[#94A3B8]">
           <Wifi
@@ -1276,9 +1297,9 @@ export const P2PTransferSection: React.FC = () => {
         </div>
       )}
 
-      {/* Identity, Room & 1-Step Direct Pairing */}
+      {/* Identity & 1-Step Direct Pairing */}
       <div className="grid grid-cols-1 gap-4 rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:grid-cols-12">
-        <div className="lg:col-span-4">
+        <div className="lg:col-span-6">
           <label
             htmlFor="p2p-device-name"
             className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
@@ -1295,38 +1316,14 @@ export const P2PTransferSection: React.FC = () => {
           />
         </div>
 
-        <form onSubmit={handleApplyRoom} className="flex items-end gap-2 lg:col-span-4">
-          <div className="flex-1">
-            <label
-              htmlFor="p2p-room-code"
-              className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
-            >
-              Комната (для автопоиска)
-            </label>
-            <input
-              id="p2p-room-code"
-              type="text"
-              value={roomInput}
-              onChange={(e) => setRoomInput(e.target.value)}
-              className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 font-mono text-sm text-[#F8FAFC] focus:border-[#4F7DF3] focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            className="rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06] whitespace-nowrap shrink-0"
-          >
-            Войти
-          </button>
-        </form>
-
         {/* 1-Step Direct Connect by 4-digit code or QR */}
-        <form onSubmit={handleConnectByCode} className="flex items-end gap-2 lg:col-span-4">
+        <form onSubmit={handleConnectByCode} className="flex items-end gap-2 lg:col-span-6">
           <div className="flex-1">
             <label
               htmlFor="p2p-direct-code"
               className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
             >
-              Быстрое подключение (код: <span className="font-mono text-[#F8FAFC]">{shortCode}</span>)
+              Подключиться по коду
             </label>
             <input
               id="p2p-direct-code"
@@ -1334,14 +1331,14 @@ export const P2PTransferSection: React.FC = () => {
               inputMode="numeric"
               value={connectCodeInput}
               onChange={(e) => setConnectCodeInput(sanitizeShortCode(e.target.value))}
-              placeholder="Код устройства (4 цифры)"
+              placeholder="4-значный код"
               className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 font-mono text-sm text-[#F8FAFC] placeholder:font-sans placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
             />
           </div>
           <button
             type="submit"
             disabled={!peerDirectReady || connectCodeInput.length < 4}
-            className="rounded-lg bg-[#4F7DF3] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] disabled:opacity-40 whitespace-nowrap shrink-0"
+            className="rounded-lg bg-[#4F7DF3] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#3D6AE0] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             Подключить
           </button>
@@ -1396,19 +1393,14 @@ export const P2PTransferSection: React.FC = () => {
         </div>
 
         {showQrBox && connectQrSvg && (
-          <div className="flex flex-col items-center gap-3 rounded-lg border border-white/[0.08] bg-[#090A0F] p-4 sm:flex-row lg:col-span-12">
+          <div className="flex flex-col items-center gap-4 rounded-lg border border-white/[0.08] bg-[#090A0F] p-4 sm:flex-row lg:col-span-12">
             <div
               className="h-32 w-32 shrink-0 overflow-hidden rounded-lg bg-white p-1"
               dangerouslySetInnerHTML={{ __html: connectQrSvg }}
             />
-            <div className="space-y-1 text-center sm:text-left">
-              <p className="text-sm font-medium text-[#F8FAFC]">
-                Отсканируйте камерой телефона
-              </p>
-              <p className="text-xs text-[#94A3B8]">
-                Телефон сразу откроет страницу и подключится к этому устройству автоматически без ввода кодов.
-              </p>
-            </div>
+            <p className="text-center text-sm font-medium text-[#F8FAFC] sm:text-left">
+              Отсканируйте камерой телефона для подключения в 1 шаг
+            </p>
           </div>
         )}
       </div>
@@ -1418,14 +1410,9 @@ export const P2PTransferSection: React.FC = () => {
         {/* Left: Devices */}
         <div className="rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:col-span-5">
           <div className="mb-4 flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-semibold text-[#F8FAFC]">
-                Доступные устройства
-              </h2>
-              <p className="text-xs text-[#94A3B8] tabular-nums">
-                Комната: <span className="font-mono text-[#E2E8F0]">{activeRoom}</span> · Найдено: {peers.length}
-              </p>
-            </div>
+            <h2 className="text-base font-semibold text-[#F8FAFC] tabular-nums">
+              Доступные устройства ({peers.length})
+            </h2>
             <button
               type="button"
               onClick={() => {
@@ -1445,9 +1432,6 @@ export const P2PTransferSection: React.FC = () => {
             <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#090A0F]/60 px-4 py-10 text-center">
               <p className="text-sm font-medium text-[#CBD5E1]">
                 Устройства пока не обнаружены
-              </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#64748B]">
-                Откройте сайт на втором устройстве или введите его 4-значный код выше (или отсканируйте QR-код).
               </p>
             </div>
           ) : (

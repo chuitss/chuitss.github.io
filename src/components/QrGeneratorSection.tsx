@@ -126,7 +126,7 @@ export const QrGeneratorSection: React.FC = () => {
 
   return (
     <section aria-labelledby="qr-heading" className="space-y-6">
-      <div className="border-b border-white/[0.08] pb-6">
+      <div className="border-b border-white/[0.08] pb-5">
         <h1
           id="qr-heading"
           className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
@@ -134,9 +134,6 @@ export const QrGeneratorSection: React.FC = () => {
         >
           Генератор QR-кодов
         </h1>
-        <p className="mt-1.5 max-w-2xl text-sm text-[#94A3B8]">
-          Создавайте QR-коды полностью в браузере из любых своих данных — ссылок, текста, настроек Wi-Fi или контактов.
-        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

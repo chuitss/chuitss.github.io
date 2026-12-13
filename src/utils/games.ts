@@ -18,7 +18,17 @@ export interface GameItem {
 //   openMode: 'embed',
 //   createdAt: 1760000000000,
 // }
-export const DEFAULT_GAMES: GameItem[] = [];
+export const DEFAULT_GAMES: GameItem[] = [
+  {
+    id: 'astromine',
+    title: 'astromine',
+    url: 'https://astrominee.ai.studio',
+    genre: 'Веб-игра',
+    description: '',
+    openMode: 'tab',
+    createdAt: 1765622400000,
+  },
+];
 
 export function normalizeGameUrl(raw: string): string {
   const trimmed = raw.trim();

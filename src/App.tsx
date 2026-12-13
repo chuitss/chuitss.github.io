@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { GameModal } from './components/GameModal';
 import { GamePlayerOverlay } from './components/GamePlayerOverlay';
 import { GamesSection } from './components/GamesSection';
 import { P2PTransferSection } from './components/P2PTransferSection';
@@ -8,27 +7,13 @@ import { DEFAULT_GAMES, GameItem } from './utils/games';
 
 type SectionId = 'games' | 'p2p' | 'qr';
 
-const GAMES_STORAGE_KEY = 'nexus_hub_games_v2';
-
-function loadStoredGames(): GameItem[] {
-  try {
-    const raw = localStorage.getItem(GAMES_STORAGE_KEY);
-    if (!raw) return DEFAULT_GAMES;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-  } catch {
-    // Ignore storage errors
-  }
-  return DEFAULT_GAMES;
-}
-
 function getInitialSection(): SectionId {
   const hash = window.location.hash.replace('#', '').toLowerCase();
   if (hash === 'p2p' || hash === 'qr' || hash === 'games') {
     return hash;
   }
   const params = new URLSearchParams(window.location.search);
-  if (params.has('room') || params.has('connect')) return 'p2p';
+  if (params.has('connect')) return 'p2p';
   return 'games';
 }
 
@@ -36,18 +21,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SectionId>(() =>
     getInitialSection()
   );
-  const [games, setGames] = useState<GameItem[]>(() => loadStoredGames());
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editingGame, setEditingGame] = useState<GameItem | null>(null);
   const [playingGame, setPlayingGame] = useState<GameItem | null>(null);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(GAMES_STORAGE_KEY, JSON.stringify(games));
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [games]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -63,28 +37,6 @@ export default function App() {
   const navigateTo = (section: SectionId) => {
     setActiveSection(section);
     window.history.replaceState(null, '', `#${section}${window.location.search}`);
-  };
-
-  const handleSaveGame = (
-    data: Omit<GameItem, 'id' | 'createdAt'>,
-    existingId?: string
-  ) => {
-    if (existingId) {
-      setGames((prev) =>
-        prev.map((g) => (g.id === existingId ? { ...g, ...data } : g))
-      );
-    } else {
-      const created: GameItem = {
-        ...data,
-        id: `game-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        createdAt: Date.now(),
-      };
-      setGames((prev) => [created, ...prev]);
-    }
-  };
-
-  const handleDeleteGame = (id: string) => {
-    setGames((prev) => prev.filter((g) => g.id !== id));
   };
 
   const navItems: Array<{ id: SectionId; label: string }> = [
@@ -110,7 +62,7 @@ export default function App() {
             chuits hub
           </a>
 
-          {/* Zone 2: Primary Navigation Links */}
+          {/* Primary Navigation Links */}
           <nav
             aria-label="Основные разделы"
             className="hidden items-center gap-7 md:flex"
@@ -134,21 +86,6 @@ export default function App() {
               );
             })}
           </nav>
-
-          {/* Zone 3: Single Primary Action */}
-          <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                navigateTo('games');
-                setEditingGame(null);
-                setModalOpen(true);
-              }}
-              className="rounded-lg bg-[#4F7DF3] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] whitespace-nowrap shrink-0"
-            >
-              Добавить игру
-            </button>
-          </div>
         </div>
 
         {/* Mobile Section Switcher */}
@@ -181,16 +118,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 sm:py-10">
         {activeSection === 'games' && (
           <GamesSection
-            games={games}
-            onAddClick={() => {
-              setEditingGame(null);
-              setModalOpen(true);
-            }}
-            onEditClick={(game) => {
-              setEditingGame(game);
-              setModalOpen(true);
-            }}
-            onDeleteGame={handleDeleteGame}
+            games={DEFAULT_GAMES}
             onPlayGame={(game) => setPlayingGame(game)}
           />
         )}
@@ -199,16 +127,6 @@ export default function App() {
 
         {activeSection === 'qr' && <QrGeneratorSection />}
       </main>
-
-      <GameModal
-        open={modalOpen}
-        editingGame={editingGame}
-        onClose={() => {
-          setModalOpen(false);
-          setEditingGame(null);
-        }}
-        onSave={handleSaveGame}
-      />
 
       <GamePlayerOverlay
         game={playingGame}

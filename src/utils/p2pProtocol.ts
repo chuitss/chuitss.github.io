@@ -76,15 +76,11 @@ export function sanitizeShortCode(raw: string): string {
 
 export function buildConnectUrl(
   originHref: string,
-  shortCode: string,
-  roomCode?: string
+  shortCode: string
 ): string {
   const url = new URL(originHref);
   url.search = '';
   url.searchParams.set('connect', shortCode);
-  if (roomCode) {
-    url.searchParams.set('room', roomCode);
-  }
   url.hash = 'p2p';
   return url.toString();
 }

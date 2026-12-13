@@ -2,10 +2,8 @@ import React, { useMemo, useState } from 'react';
 import {
   ExternalLink,
   Gamepad2,
-  Pencil,
   Play,
   Search,
-  Trash2,
 } from 'lucide-react';
 import {
   extractDomainLabel,
@@ -15,17 +13,11 @@ import {
 
 interface GamesSectionProps {
   games: GameItem[];
-  onAddClick: () => void;
-  onEditClick: (game: GameItem) => void;
-  onDeleteGame: (id: string) => void;
   onPlayGame: (game: GameItem) => void;
 }
 
 export const GamesSection: React.FC<GamesSectionProps> = ({
   games,
-  onAddClick,
-  onEditClick,
-  onDeleteGame,
   onPlayGame,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -43,7 +35,7 @@ export const GamesSection: React.FC<GamesSectionProps> = ({
 
   return (
     <section aria-labelledby="games-heading" className="space-y-6">
-      <div className="border-b border-white/[0.08] pb-6">
+      <div className="border-b border-white/[0.08] pb-5">
         <h1
           id="games-heading"
           className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
@@ -51,9 +43,6 @@ export const GamesSection: React.FC<GamesSectionProps> = ({
         >
           Каталог веб-игр
         </h1>
-        <p className="mt-1.5 max-w-2xl text-sm text-[#94A3B8]">
-          Добавляйте ссылки на свои браузерные проекты и запускайте их прямо на странице или в новой вкладке.
-        </p>
       </div>
 
       {/* Search & Genre filter */}
@@ -107,13 +96,8 @@ export const GamesSection: React.FC<GamesSectionProps> = ({
           <h2 className="text-base font-medium text-[#F8FAFC]">
             {games.length === 0 ? 'Список игр пока пуст' : 'Игры по запросу не найдены'}
           </h2>
-          <p className="mt-1 max-w-md text-sm text-[#94A3B8]">
-            {games.length === 0
-              ? 'Добавьте URL своей первой веб-игры, чтобы она появилась в каталоге.'
-              : 'Попробуйте изменить поисковый запрос или сбросить фильтр по жанру.'}
-          </p>
-          <div className="mt-5 flex items-center gap-3">
-            {games.length > 0 ? (
+          {games.length > 0 && (
+            <div className="mt-5 flex items-center gap-3">
               <button
                 type="button"
                 onClick={() => {
@@ -124,16 +108,8 @@ export const GamesSection: React.FC<GamesSectionProps> = ({
               >
                 Сбросить фильтры
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onAddClick}
-                className="rounded-lg bg-[#4F7DF3] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6AE0]"
-              >
-                Добавить первую игру
-              </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       ) : (
         <div
@@ -193,25 +169,6 @@ export const GamesSection: React.FC<GamesSectionProps> = ({
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   )}
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onEditClick(game)}
-                    aria-label={`Изменить '${game.title}'`}
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteGame(game.id)}
-                    aria-label={`Удалить '${game.title}'`}
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3B8] transition-colors hover:bg-rose-500/15 hover:text-rose-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
                 </div>
               </div>
             </article>

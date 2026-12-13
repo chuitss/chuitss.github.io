@@ -69,7 +69,10 @@ test('games: filtering and JSON import validation', () => {
   const filtered = filterGames(sample, 'змейка', 'Все');
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].id, 'g1');
-  assert.equal(DEFAULT_GAMES.length, 0);
+  assert.equal(DEFAULT_GAMES.length, 1);
+  assert.equal(DEFAULT_GAMES[0].title, 'astromine');
+  assert.equal(DEFAULT_GAMES[0].url, 'https://astrominee.ai.studio');
+  assert.equal(DEFAULT_GAMES[0].openMode, 'tab');
 
   const okImport = parseGamesImport(
     JSON.stringify([{ title: 'Platformer', url: 'https://user.github.io/jump', genre: 'Платформер' }])
@@ -182,6 +185,6 @@ test('p2pProtocol: short code and one-step connect URL helpers', () => {
   const code = generateShortCode();
   assert.match(code, /^\d{4}$/);
   assert.equal(sanitizeShortCode('ab-48 29!'), '4829');
-  const url = buildConnectUrl('https://chuitss.github.io/#p2p', '4829', 'home-lan');
-  assert.equal(url, 'https://chuitss.github.io/?connect=4829&room=home-lan#p2p');
+  const url = buildConnectUrl('https://chuitss.github.io/#p2p', '4829');
+  assert.equal(url, 'https://chuitss.github.io/?connect=4829#p2p');
 });
