@@ -1204,7 +1204,7 @@ export const P2PTransferSection: React.FC = () => {
             className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
             style={{ textWrap: 'balance' }}
           >
-            Передача файлов P2P
+            Передача файлов
           </h1>
           <p className="max-w-2xl text-sm text-[#94A3B8]">
             Выберите устройство в комнате или подключитесь напрямую в 1 шаг по 4-значному коду или QR.
