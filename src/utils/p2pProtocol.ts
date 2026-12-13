@@ -8,6 +8,7 @@ export interface PeerDevice {
   id: string;
   name: string;
   platform: string;
+  shortCode?: string;
   lastSeen: number;
   source: 'local-tab' | 'network';
 }
@@ -63,6 +64,29 @@ export function sanitizeRoomCode(raw: string): string {
     .replace(/^-|-$/g, '')
     .slice(0, 32);
   return cleaned || 'local-room';
+}
+
+export function generateShortCode(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+export function sanitizeShortCode(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 6);
+}
+
+export function buildConnectUrl(
+  originHref: string,
+  shortCode: string,
+  roomCode?: string
+): string {
+  const url = new URL(originHref);
+  url.search = '';
+  url.searchParams.set('connect', shortCode);
+  if (roomCode) {
+    url.searchParams.set('room', roomCode);
+  }
+  url.hash = 'p2p';
+  return url.toString();
 }
 
 export function detectDevicePlatform(): string {

@@ -28,7 +28,7 @@ function getInitialSection(): SectionId {
     return hash;
   }
   const params = new URLSearchParams(window.location.search);
-  if (params.has('room')) return 'p2p';
+  if (params.has('room') || params.has('connect')) return 'p2p';
   return 'games';
 }
 

@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Download,
   File as FileIcon,
   Laptop,
+  Link2,
+  QrCode,
   RefreshCw,
   Send,
   Smartphone,
@@ -19,19 +20,22 @@ import {
   BrokerStatus,
   mergePeerList,
   P2PSignalingClient,
-  SignalEnvelope,
 } from '../services/p2pSignaling';
+import { DirectChannelMessage, PeerDirectClient } from '../services/peerDirect';
 import {
+  buildConnectUrl,
   CHUNK_SIZE_BYTES,
   ControlFrame,
   detectDevicePlatform,
   FileDescriptor,
   formatBytes,
   formatSpeed,
+  generateShortCode,
   IncomingFileAssembler,
   PeerDevice,
   ReceivedFileResult,
   sanitizeRoomCode,
+  sanitizeShortCode,
   sliceBufferIntoChunks,
   TransferStatus,
 } from '../utils/p2pProtocol';
@@ -42,6 +46,7 @@ interface PendingIncomingRequest {
   fromName: string;
   files: FileDescriptor[];
   totalSize: number;
+  transport: 'room' | 'direct';
 }
 
 interface TransferRecord {
@@ -62,14 +67,24 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
 function getInitialDeviceId(): string {
-  const key = 'nexus_p2p_tab_id';
+  const key = 'chuits_p2p_tab_id';
   const existing = sessionStorage.getItem(key);
   if (existing) return existing;
   const created = `dev-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36).slice(-4)}`;
+  sessionStorage.setItem(key, created);
+  return created;
+}
+
+function getInitialShortCode(): string {
+  const key = 'chuits_p2p_short_code';
+  const existing = sessionStorage.getItem(key);
+  if (existing && /^\d{4}$/.test(existing)) return existing;
+  const created = generateShortCode();
   sessionStorage.setItem(key, created);
   return created;
 }
@@ -88,9 +103,25 @@ function getInitialRoomCode(): string {
   return sanitizeRoomCode(localStorage.getItem('nexus_p2p_room') || 'home-lan');
 }
 
+function getInitialConnectTarget(): string {
+  const params = new URLSearchParams(window.location.search);
+  return sanitizeShortCode(params.get('connect') || '');
+}
+
 export const P2PTransferSection: React.FC = () => {
   const platform = useMemo(() => detectDevicePlatform(), []);
   const deviceId = useMemo(() => getInitialDeviceId(), []);
+  const initialConnectTarget = useMemo(() => getInitialConnectTarget(), []);
+
+  const [shortCode, setShortCode] = useState<string>(() => getInitialShortCode());
+  const [peerDirectReady, setPeerDirectReady] = useState(false);
+  const [connectCodeInput, setConnectCodeInput] = useState(initialConnectTarget);
+  const [connectFeedback, setConnectFeedback] = useState<{
+    type: 'info' | 'error' | 'success';
+    text: string;
+  } | null>(null);
+  const [showQrBox, setShowQrBox] = useState(false);
+  const [connectQrSvg, setConnectQrSvg] = useState('');
 
   const [deviceName, setDeviceName] = useState<string>(() =>
     getInitialDeviceName(platform)
@@ -98,30 +129,40 @@ export const P2PTransferSection: React.FC = () => {
   const [roomInput, setRoomInput] = useState<string>(() => getInitialRoomCode());
   const [activeRoom, setActiveRoom] = useState<string>(() => getInitialRoomCode());
   const [brokerStatus, setBrokerStatus] = useState<BrokerStatus>('connecting');
-  const [peers, setPeers] = useState<PeerDevice[]>([]);
+  const [roomPeers, setRoomPeers] = useState<PeerDevice[]>([]);
+  const [directPeers, setDirectPeers] = useState<PeerDevice[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
-  const [copiedRoomLink, setCopiedRoomLink] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const [incomingRequest, setIncomingRequest] =
     useState<PendingIncomingRequest | null>(null);
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
 
-  // Offline manual SDP fallback state
-  const [showManualMode, setShowManualMode] = useState(false);
-  const [manualRole, setManualRole] = useState<'sender' | 'receiver'>('sender');
-  const [manualOfferText, setManualOfferText] = useState('');
-  const [manualAnswerText, setManualAnswerText] = useState('');
-  const [manualStatus, setManualStatus] = useState<string>('Ожидание подключения');
-  const [manualConnected, setManualConnected] = useState(false);
-
   const fileInputRef = useRef<HTMLInputElement>(null);
   const signalingRef = useRef<P2PSignalingClient | null>(null);
+  const directClientRef = useRef<PeerDirectClient | null>(null);
+  const autoConnectDoneRef = useRef(false);
+
+  const shortCodeRef = useRef(shortCode);
+  shortCodeRef.current = shortCode;
+
+  const peers = useMemo(() => {
+    const map = new Map<string, PeerDevice>();
+    for (const p of roomPeers) {
+      if (p.id !== deviceId) map.set(p.id, p);
+    }
+    for (const dp of directPeers) {
+      if (dp.id !== deviceId) map.set(dp.id, dp);
+    }
+    return Array.from(map.values());
+  }, [roomPeers, directPeers, deviceId]);
+
   const peersRef = useRef<PeerDevice[]>([]);
   peersRef.current = peers;
 
-  // Refs for active WebRTC transfers
+  // Refs for active transfers
   const pcMapRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const dcMapRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const pendingSendFilesRef = useRef<Map<string, File[]>>(new Map());
@@ -131,10 +172,6 @@ export const P2PTransferSection: React.FC = () => {
   const transferSpeedRef = useRef<Map<string, { lastTs: number; lastBytes: number }>>(
     new Map()
   );
-
-  // Manual SDP refs
-  const manualPcRef = useRef<RTCPeerConnection | null>(null);
-  const manualDcRef = useRef<RTCDataChannel | null>(null);
 
   const updateTransfer = useCallback(
     (id: string, updater: (prev: TransferRecord) => TransferRecord) => {
@@ -204,6 +241,93 @@ export const P2PTransferSection: React.FC = () => {
     return 'Прямой P2P-канал';
   }, []);
 
+  const streamFilesViaDirectClient = useCallback(
+    async (transferId: string, toDeviceId: string, files: File[]) => {
+      const client = directClientRef.current;
+      if (!client || !client.hasDirectConnection(toDeviceId)) {
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'error',
+          errorMessage: 'Прямое подключение потеряно',
+        }));
+        return;
+      }
+
+      updateTransfer(transferId, (t) => ({
+        ...t,
+        status: 'transferring',
+        routeLabel: 'Прямой канал (1-шаговое подключение)',
+      }));
+
+      let totalSent = 0;
+      const startTs = Date.now();
+      try {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const startFrame: ControlFrame = {
+            kind: 'file-start',
+            fileIndex: i,
+            name: file.name,
+            size: file.size,
+            mime: file.type || 'application/octet-stream',
+          };
+          client.sendMessage(toDeviceId, {
+            kind: 'direct-control-frame',
+            transferId,
+            frame: JSON.stringify(startFrame),
+          });
+
+          const buffer = await file.arrayBuffer();
+          const chunks = sliceBufferIntoChunks(buffer, CHUNK_SIZE_BYTES);
+          for (const chunk of chunks) {
+            let guard = 0;
+            while (client.getBufferedAmount(toDeviceId) > 512 * 1024 && guard < 120) {
+              await new Promise((r) => window.setTimeout(r, 25));
+              guard++;
+            }
+            const ok = client.sendBinary(toDeviceId, transferId, chunk);
+            if (!ok) {
+              throw new Error('Соединение закрыто во время передачи');
+            }
+            totalSent += chunk.byteLength;
+            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
+            updateTransfer(transferId, (t) => ({
+              ...t,
+              bytesTransferred: totalSent,
+              speedBps: totalSent / dt,
+            }));
+          }
+
+          client.sendMessage(toDeviceId, {
+            kind: 'direct-control-frame',
+            transferId,
+            frame: JSON.stringify({ kind: 'file-end', fileIndex: i } satisfies ControlFrame),
+          });
+        }
+
+        client.sendMessage(toDeviceId, {
+          kind: 'direct-control-frame',
+          transferId,
+          frame: JSON.stringify({ kind: 'transfer-complete' } satisfies ControlFrame),
+        });
+
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'completed',
+          bytesTransferred: t.totalSize,
+        }));
+        pendingSendFilesRef.current.delete(transferId);
+      } catch (err) {
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'error',
+          errorMessage: err instanceof Error ? err.message : 'Ошибка передачи',
+        }));
+      }
+    },
+    [updateTransfer]
+  );
+
   const streamFilesOverChannel = useCallback(
     async (transferId: string, dc: RTCDataChannel, files: File[], pc: RTCPeerConnection) => {
       const route = await detectRouteLabel(pc);
@@ -255,17 +379,11 @@ export const P2PTransferSection: React.FC = () => {
             dc.send(chunk);
             totalSent += chunk.byteLength;
 
-            const now = Date.now();
-            const tracker = transferSpeedRef.current.get(transferId);
-            let speed = 0;
-            if (tracker) {
-              const dt = Math.max(0.1, (now - startTs) / 1000);
-              speed = totalSent / dt;
-            }
+            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
             updateTransfer(transferId, (t) => ({
               ...t,
               bytesTransferred: totalSent,
-              speedBps: speed,
+              speedBps: totalSent / dt,
             }));
           }
 
@@ -312,15 +430,12 @@ export const P2PTransferSection: React.FC = () => {
             const frame = JSON.parse(ev.data) as ControlFrame;
             const allDone = assembler.handleControlFrame(frame);
             if (allDone) {
-              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => {
-                const blob = new Blob(f.parts as BlobPart[], { type: f.type });
-                return {
-                  name: f.name,
-                  size: f.size,
-                  type: f.type,
-                  url: URL.createObjectURL(blob),
-                };
-              });
+              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
+                name: f.name,
+                size: f.size,
+                type: f.type,
+                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
+              }));
               updateTransfer(transferId, (t) => ({
                 ...t,
                 status: 'completed',
@@ -330,14 +445,14 @@ export const P2PTransferSection: React.FC = () => {
               window.setTimeout(() => cleanupPeerConnection(transferId), 1000);
             }
           } catch {
-            // Ignore invalid JSON frame
+            // Ignore
           }
           return;
         }
 
         if (ev.data instanceof ArrayBuffer) {
           const received = assembler.pushBinaryChunk(ev.data);
-          const dt = Math.max(0.1, (Date.now() - startTs) / 1000);
+          const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
           updateTransfer(transferId, (t) => ({
             ...t,
             bytesTransferred: received,
@@ -468,7 +583,7 @@ export const P2PTransferSection: React.FC = () => {
                 ...t,
                 status: 'error',
                 errorMessage:
-                  'Таймаут P2P-соединения. Проверьте сеть или используйте подключение по коду.',
+                  'Таймаут P2P-канала. Попробуйте подключиться в 1 шаг по 4-значному коду или QR.',
               }
         );
       }, 14000);
@@ -523,12 +638,178 @@ export const P2PTransferSection: React.FC = () => {
         sdp: offer,
       });
     },
-    [cleanupPeerConnection, deviceId, streamFilesOverChannel, streamFilesViaBroadcast, updateTransfer]
+    [
+      cleanupPeerConnection,
+      deviceId,
+      streamFilesOverChannel,
+      streamFilesViaBroadcast,
+      updateTransfer,
+    ]
   );
 
-  // Initialize signaling client per room
+  // Initialize PeerJS 1-step direct connection client
   useEffect(() => {
-    setPeers([]);
+    const direct = new PeerDirectClient({
+      initialCode: shortCode,
+      deviceId,
+      deviceName,
+      platform,
+      onReady: (assignedCode) => {
+        sessionStorage.setItem('chuits_p2p_short_code', assignedCode);
+        setShortCode(assignedCode);
+        signalingRef.current?.updateShortCode(assignedCode);
+        if (initialConnectTarget && !autoConnectDoneRef.current) {
+          autoConnectDoneRef.current = true;
+          if (initialConnectTarget !== assignedCode) {
+            setConnectFeedback({
+              type: 'info',
+              text: `Подключение к устройству ${initialConnectTarget}...`,
+            });
+            direct.connectToCode(initialConnectTarget);
+          }
+        }
+      },
+      onStatusChange: (ready) => setPeerDirectReady(ready),
+      onPeerConnected: (peer) => {
+        setDirectPeers((prev) =>
+          mergePeerList(prev, {
+            id: peer.id,
+            name: peer.name,
+            platform: peer.platform,
+            shortCode: peer.shortCode,
+            source: 'network',
+          })
+        );
+        setSelectedPeerId((curr) => curr || peer.id);
+        setConnectFeedback({
+          type: 'success',
+          text: `Устройство «${peer.name}» подключено напрямую`,
+        });
+      },
+      onPeerDisconnected: (remoteId) => {
+        setDirectPeers((prev) => prev.filter((p) => p.id !== remoteId));
+      },
+      onError: (message) => {
+        setConnectFeedback({ type: 'error', text: message });
+      },
+      onMessage: (fromDeviceId, msg: DirectChannelMessage) => {
+        if (msg.kind === 'direct-transfer-request') {
+          setIncomingRequest({
+            transferId: msg.transferId,
+            fromId: fromDeviceId,
+            fromName: msg.fromName,
+            files: msg.files,
+            totalSize: msg.totalSize,
+            transport: 'direct',
+          });
+          return;
+        }
+
+        if (msg.kind === 'direct-transfer-decline') {
+          updateTransfer(msg.transferId, (t) => ({ ...t, status: 'declined' }));
+          pendingSendFilesRef.current.delete(msg.transferId);
+          return;
+        }
+
+        if (msg.kind === 'direct-transfer-cancel') {
+          setIncomingRequest((curr) =>
+            curr?.transferId === msg.transferId ? null : curr
+          );
+          updateTransfer(msg.transferId, (t) => ({ ...t, status: 'cancelled' }));
+          assemblersRef.current.delete(msg.transferId);
+          return;
+        }
+
+        if (msg.kind === 'direct-transfer-accept') {
+          const files = pendingSendFilesRef.current.get(msg.transferId);
+          if (files) {
+            streamFilesViaDirectClient(msg.transferId, fromDeviceId, files);
+          }
+          return;
+        }
+
+        if (msg.kind === 'direct-control-frame') {
+          let assembler = assemblersRef.current.get(msg.transferId);
+          if (!assembler) {
+            assembler = new IncomingFileAssembler(0);
+            assemblersRef.current.set(msg.transferId, assembler);
+          }
+          try {
+            const frame = JSON.parse(msg.frame) as ControlFrame;
+            const allDone = assembler.handleControlFrame(frame);
+            if (allDone) {
+              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
+                name: f.name,
+                size: f.size,
+                type: f.type,
+                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
+              }));
+              updateTransfer(msg.transferId, (t) => ({
+                ...t,
+                status: 'completed',
+                bytesTransferred: t.totalSize,
+                routeLabel: 'Прямой канал (1-шаговое подключение)',
+                receivedFiles: results,
+              }));
+              assemblersRef.current.delete(msg.transferId);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      },
+      onBinary: (_fromDeviceId, transferId, data) => {
+        const assembler = assemblersRef.current.get(transferId);
+        if (assembler) {
+          const bytes = assembler.pushBinaryChunk(data);
+          updateTransfer(transferId, (t) => ({
+            ...t,
+            status: 'transferring',
+            routeLabel: 'Прямой канал (1-шаговое подключение)',
+            bytesTransferred: bytes,
+          }));
+        }
+      },
+    });
+
+    directClientRef.current = direct;
+
+    const handleWake = () => {
+      if (document.visibilityState !== 'hidden') {
+        direct.ensureConnected();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('online', handleWake);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('online', handleWake);
+      direct.destroy();
+      directClientRef.current = null;
+    };
+  }, [deviceId, initialConnectTarget, platform, streamFilesViaDirectClient, updateTransfer]);
+
+  // Generate QR SVG for 1-step direct connection
+  const connectUrl = useMemo(
+    () => buildConnectUrl(window.location.href, shortCode, activeRoom),
+    [shortCode, activeRoom]
+  );
+
+  useEffect(() => {
+    if (!showQrBox) return;
+    QRCode.toString(connectUrl, {
+      type: 'svg',
+      margin: 2,
+      color: { dark: '#090A0F', light: '#FFFFFF' },
+    })
+      .then((svg) => setConnectQrSvg(svg))
+      .catch(() => {});
+  }, [connectUrl, showQrBox]);
+
+  // Initialize room discovery signaling client
+  useEffect(() => {
+    setRoomPeers([]);
     setSelectedPeerId(null);
 
     const client = new P2PSignalingClient({
@@ -536,26 +817,30 @@ export const P2PTransferSection: React.FC = () => {
       deviceId,
       deviceName,
       platform,
+      shortCode: shortCodeRef.current,
       onStatusChange: (status) => setBrokerStatus(status),
       onSignal: async (msg, source) => {
         if (msg.type === 'presence') {
-          setPeers((prev) =>
+          setRoomPeers((prev) =>
             mergePeerList(prev, {
               id: msg.fromId,
               name: msg.name,
               platform: msg.platform,
+              shortCode: msg.shortCode,
               source,
             })
           );
+          if (initialConnectTarget && msg.shortCode === initialConnectTarget) {
+            setSelectedPeerId((curr) => curr || msg.fromId);
+          }
           return;
         }
 
         if (msg.type === 'leave') {
-          setPeers((prev) => prev.filter((p) => p.id !== msg.fromId));
+          setRoomPeers((prev) => prev.filter((p) => p.id !== msg.fromId));
           return;
         }
 
-        // Targeted signaling messages
         if ('toId' in msg && msg.toId !== deviceId) return;
 
         if (msg.type === 'transfer-request') {
@@ -565,6 +850,7 @@ export const P2PTransferSection: React.FC = () => {
             fromName: msg.fromName,
             files: msg.files,
             totalSize: msg.totalSize,
+            transport: 'room',
           });
           return;
         }
@@ -697,27 +983,38 @@ export const P2PTransferSection: React.FC = () => {
 
     signalingRef.current = client;
 
-    // Prune stale peers every 5 seconds
     const pruneTimer = window.setInterval(() => {
-      const cutoff = Date.now() - 12000;
-      setPeers((prev) => prev.filter((p) => p.lastSeen >= cutoff));
-    }, 5000);
+      const cutoff = Date.now() - 9000;
+      setRoomPeers((prev) => prev.filter((p) => p.lastSeen >= cutoff));
+    }, 3000);
 
     const handleUnload = () => client.destroy();
     window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
 
     return () => {
       window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
       window.clearInterval(pruneTimer);
       client.destroy();
       signalingRef.current = null;
     };
-  }, [activeRoom, cleanupPeerConnection, deviceId, platform, startSenderWebRTC, updateTransfer]);
+  }, [
+    activeRoom,
+    cleanupPeerConnection,
+    deviceId,
+    initialConnectTarget,
+    platform,
+    startSenderWebRTC,
+    updateTransfer,
+  ]);
 
-  // Keep device name synced without reconnecting room
+  // Keep device name synced
   useEffect(() => {
+    const cleanName = deviceName.trim() || `${platform} · Устройство`;
     localStorage.setItem('nexus_p2p_device_name', deviceName);
-    signalingRef.current?.updateDeviceName(deviceName.trim() || `${platform} · Устройство`);
+    signalingRef.current?.updateDeviceName(cleanName);
+    directClientRef.current?.updateName(cleanName);
   }, [deviceName, platform]);
 
   const handleApplyRoom = (e: React.FormEvent) => {
@@ -728,23 +1025,41 @@ export const P2PTransferSection: React.FC = () => {
     setActiveRoom(cleaned);
   };
 
-  const handleCopyRoomLink = async () => {
-    const url = new URL(window.location.href);
-    url.searchParams.set('room', activeRoom);
-    url.hash = 'p2p';
+  const handleConnectByCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = sanitizeShortCode(connectCodeInput);
+    if (clean.length < 4) {
+      setConnectFeedback({
+        type: 'error',
+        text: 'Введите 4-значный код второго устройства',
+      });
+      return;
+    }
+    const matchingRoomPeer = peers.find((p) => p.shortCode === clean);
+    if (matchingRoomPeer) {
+      setSelectedPeerId(matchingRoomPeer.id);
+    }
+    setConnectFeedback({
+      type: 'info',
+      text: `Подключение к устройству ${clean}...`,
+    });
+    directClientRef.current?.connectToCode(clean);
+  };
+
+  const handleCopyConnectLink = async () => {
     try {
-      await navigator.clipboard.writeText(url.toString());
-      setCopiedRoomLink(true);
-      window.setTimeout(() => setCopiedRoomLink(false), 2000);
+      await navigator.clipboard.writeText(connectUrl);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
     } catch {
-      // Fallback ignored
+      // Ignore
     }
   };
 
   const handleFilesAdded = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const incoming = Array.from(fileList);
-    setSelectedFiles((prev) => [...prev, ...incoming]);
+    const added = Array.from(fileList);
+    setSelectedFiles((prev) => [...prev, ...added]);
   };
 
   const handleSendTransferRequest = () => {
@@ -777,15 +1092,27 @@ export const P2PTransferSection: React.FC = () => {
       ...prev,
     ]);
 
-    signalingRef.current?.send({
-      type: 'transfer-request',
-      transferId,
-      fromId: deviceId,
-      fromName: deviceName.trim() || platform,
-      toId: targetPeer.id,
-      files: descriptors,
-      totalSize,
-    });
+    const directOpen = directClientRef.current?.hasDirectConnection(targetPeer.id);
+    if (directOpen) {
+      directClientRef.current?.sendMessage(targetPeer.id, {
+        kind: 'direct-transfer-request',
+        transferId,
+        fromId: deviceId,
+        fromName: deviceName.trim() || platform,
+        files: descriptors,
+        totalSize,
+      });
+    } else {
+      signalingRef.current?.send({
+        type: 'transfer-request',
+        transferId,
+        fromId: deviceId,
+        fromName: deviceName.trim() || platform,
+        toId: targetPeer.id,
+        files: descriptors,
+        totalSize,
+      });
+    }
 
     setSelectedFiles([]);
   };
@@ -808,6 +1135,15 @@ export const P2PTransferSection: React.FC = () => {
       },
       ...prev,
     ]);
+
+    if (req.transport === 'direct') {
+      assemblersRef.current.set(req.transferId, new IncomingFileAssembler(req.totalSize));
+      directClientRef.current?.sendMessage(req.fromId, {
+        kind: 'direct-transfer-accept',
+        transferId: req.transferId,
+      });
+      return;
+    }
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcMapRef.current.set(req.transferId, pc);
@@ -841,181 +1177,22 @@ export const P2PTransferSection: React.FC = () => {
     if (!incomingRequest) return;
     const req = incomingRequest;
     setIncomingRequest(null);
-    signalingRef.current?.send({
-      type: 'transfer-decline',
-      transferId: req.transferId,
-      fromId: deviceId,
-      toId: req.fromId,
-    });
-  };
-
-  // Manual Offline SDP Handshake Handlers (zero signaling server required!)
-  const createManualOffer = async () => {
-    manualPcRef.current?.close();
-    setManualConnected(false);
-    setManualAnswerText('');
-    setManualStatus('Сбор локальных адресов...');
-
-    const pc = new RTCPeerConnection();
-    manualPcRef.current = pc;
-
-    const dc = pc.createDataChannel('manual-files', { ordered: true });
-    manualDcRef.current = dc;
-    dc.onopen = () => {
-      setManualConnected(true);
-      setManualStatus('Прямой локальный канал открыт');
-    };
-
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-
-    await new Promise<void>((resolve) => {
-      if (pc.iceGatheringState === 'complete') {
-        resolve();
-        return;
-      }
-      const timer = window.setTimeout(resolve, 1500);
-      pc.onicegatheringstatechange = () => {
-        if (pc.iceGatheringState === 'complete') {
-          window.clearTimeout(timer);
-          resolve();
-        }
-      };
-    });
-
-    setManualOfferText(btoa(unescape(encodeURIComponent(JSON.stringify(pc.localDescription)))));
-    setManualStatus('Передайте этот код на второе устройство и вставьте ответ ниже');
-  };
-
-  const applyManualAnswer = async () => {
-    const pc = manualPcRef.current;
-    if (!pc || !manualAnswerText.trim()) return;
-    try {
-      const sdp = JSON.parse(decodeURIComponent(escape(atob(manualAnswerText.trim()))));
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-      setManualStatus('Установка локального соединения...');
-    } catch {
-      setManualStatus('Некорректный код ответа');
-    }
-  };
-
-  const acceptManualOffer = async () => {
-    if (!manualOfferText.trim()) return;
-    manualPcRef.current?.close();
-    setManualConnected(false);
-
-    const pc = new RTCPeerConnection();
-    manualPcRef.current = pc;
-
-    const manualTransferId = `manual-${Date.now()}`;
-    pc.ondatachannel = (ev) => {
-      manualDcRef.current = ev.channel;
-      ev.channel.binaryType = 'arraybuffer';
-      let assembler: IncomingFileAssembler | null = null;
-      ev.channel.onopen = () => {
-        setManualConnected(true);
-        setManualStatus('Прямой локальный канал открыт — готов к приёму файлов');
-      };
-      ev.channel.onmessage = (msgEv) => {
-        if (typeof msgEv.data === 'string') {
-          const parsed = JSON.parse(msgEv.data);
-          if (parsed.kind === 'manual-header') {
-            assembler = new IncomingFileAssembler(parsed.totalSize);
-            setTransfers((prev) => [
-              {
-                id: manualTransferId,
-                direction: 'receive',
-                peerName: 'Оффлайн-устройство',
-                files: parsed.files,
-                totalSize: parsed.totalSize,
-                bytesTransferred: 0,
-                speedBps: 0,
-                status: 'transferring',
-                routeLabel: 'Оффлайн LAN P2P',
-              },
-              ...prev,
-            ]);
-          } else if (assembler) {
-            const done = assembler.handleControlFrame(parsed);
-            if (done) {
-              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
-                name: f.name,
-                size: f.size,
-                type: f.type,
-                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
-              }));
-              updateTransfer(manualTransferId, (t) => ({
-                ...t,
-                status: 'completed',
-                bytesTransferred: t.totalSize,
-                receivedFiles: results,
-              }));
-            }
-          }
-        } else if (msgEv.data instanceof ArrayBuffer && assembler) {
-          const bytes = assembler.pushBinaryChunk(msgEv.data);
-          updateTransfer(manualTransferId, (t) => ({ ...t, bytesTransferred: bytes }));
-        }
-      };
-    };
-
-    try {
-      const offer = JSON.parse(decodeURIComponent(escape(atob(manualOfferText.trim()))));
-      await pc.setRemoteDescription(new RTCSessionDescription(offer));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-
-      await new Promise<void>((resolve) => {
-        if (pc.iceGatheringState === 'complete') {
-          resolve();
-          return;
-        }
-        const timer = window.setTimeout(resolve, 1500);
-        pc.onicegatheringstatechange = () => {
-          if (pc.iceGatheringState === 'complete') {
-            window.clearTimeout(timer);
-            resolve();
-          }
-        };
+    if (req.transport === 'direct') {
+      directClientRef.current?.sendMessage(req.fromId, {
+        kind: 'direct-transfer-decline',
+        transferId: req.transferId,
       });
-
-      setManualAnswerText(btoa(unescape(encodeURIComponent(JSON.stringify(pc.localDescription)))));
-      setManualStatus('Передайте код ответа обратно отправителю');
-    } catch {
-      setManualStatus('Не удалось прочитать код предложения');
+    } else {
+      signalingRef.current?.send({
+        type: 'transfer-decline',
+        transferId: req.transferId,
+        fromId: deviceId,
+        toId: req.fromId,
+      });
     }
   };
 
-  const sendViaManualChannel = async () => {
-    const dc = manualDcRef.current;
-    const pc = manualPcRef.current;
-    if (!dc || dc.readyState !== 'open' || selectedFiles.length === 0 || !pc) return;
-    const trId = `manual-send-${Date.now()}`;
-    const descriptors: FileDescriptor[] = selectedFiles.map((f) => ({
-      name: f.name,
-      size: f.size,
-      type: f.type || 'application/octet-stream',
-    }));
-    const totalSize = descriptors.reduce((s, f) => s + f.size, 0);
-    setTransfers((prev) => [
-      {
-        id: trId,
-        direction: 'send',
-        peerName: 'Оффлайн-устройство',
-        files: descriptors,
-        totalSize,
-        bytesTransferred: 0,
-        speedBps: 0,
-        status: 'transferring',
-        routeLabel: 'Оффлайн LAN P2P',
-      },
-      ...prev,
-    ]);
-    dc.send(JSON.stringify({ kind: 'manual-header', files: descriptors, totalSize }));
-    await streamFilesOverChannel(trId, dc, selectedFiles, pc);
-    setSelectedFiles([]);
-  };
-
+  const networkConnected = brokerStatus === 'connected' || peerDirectReady;
   const totalSelectedBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
 
   return (
@@ -1030,14 +1207,14 @@ export const P2PTransferSection: React.FC = () => {
             Передача файлов P2P
           </h1>
           <p className="max-w-2xl text-sm text-[#94A3B8]">
-            Прямая передача файлов между устройствами через WebRTC. В одной Wi-Fi или локальной сети трафик идёт напрямую без загрузки на сервер.
+            Выберите устройство в комнате или подключитесь напрямую в 1 шаг по 4-значному коду или QR.
           </p>
         </div>
 
         <div className="flex items-center gap-2 text-xs text-[#94A3B8]">
           <Wifi
             className={`h-4 w-4 ${
-              brokerStatus === 'connected'
+              networkConnected
                 ? 'text-emerald-400'
                 : brokerStatus === 'connecting'
                 ? 'text-amber-400'
@@ -1046,11 +1223,11 @@ export const P2PTransferSection: React.FC = () => {
             aria-hidden="true"
           />
           <span>
-            {brokerStatus === 'connected'
-              ? 'Поиск устройств по сети активен'
+            {networkConnected
+              ? 'Подключено к сети'
               : brokerStatus === 'connecting'
-              ? 'Подключение к сигнальной сети...'
-              : 'Локальный режим (вкладки браузера)'}
+              ? 'Подключение к сети...'
+              : 'Локальный режим (вкладки)'}
           </span>
         </div>
       </div>
@@ -1099,9 +1276,9 @@ export const P2PTransferSection: React.FC = () => {
         </div>
       )}
 
-      {/* Identity & Room Bar */}
+      {/* Identity, Room & 1-Step Direct Pairing */}
       <div className="grid grid-cols-1 gap-4 rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:grid-cols-12">
-        <div className="lg:col-span-5">
+        <div className="lg:col-span-4">
           <label
             htmlFor="p2p-device-name"
             className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
@@ -1118,13 +1295,13 @@ export const P2PTransferSection: React.FC = () => {
           />
         </div>
 
-        <form onSubmit={handleApplyRoom} className="flex items-end gap-2 lg:col-span-5">
+        <form onSubmit={handleApplyRoom} className="flex items-end gap-2 lg:col-span-4">
           <div className="flex-1">
             <label
               htmlFor="p2p-room-code"
               className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
             >
-              Код сети / комнаты (одинаковый на обоих устройствах)
+              Комната (для автопоиска)
             </label>
             <input
               id="p2p-room-code"
@@ -1136,31 +1313,104 @@ export const P2PTransferSection: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="rounded-lg border border-white/[0.1] bg-[#090A0F] px-4 py-2 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06] whitespace-nowrap shrink-0"
+            className="rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06] whitespace-nowrap shrink-0"
           >
             Войти
           </button>
         </form>
 
-        <div className="flex items-end lg:col-span-2">
+        {/* 1-Step Direct Connect by 4-digit code or QR */}
+        <form onSubmit={handleConnectByCode} className="flex items-end gap-2 lg:col-span-4">
+          <div className="flex-1">
+            <label
+              htmlFor="p2p-direct-code"
+              className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
+            >
+              Быстрое подключение (код: <span className="font-mono text-[#F8FAFC]">{shortCode}</span>)
+            </label>
+            <input
+              id="p2p-direct-code"
+              type="text"
+              inputMode="numeric"
+              value={connectCodeInput}
+              onChange={(e) => setConnectCodeInput(sanitizeShortCode(e.target.value))}
+              placeholder="Код устройства (4 цифры)"
+              className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 font-mono text-sm text-[#F8FAFC] placeholder:font-sans placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+            />
+          </div>
           <button
-            type="button"
-            onClick={handleCopyRoomLink}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#090A0F] px-3 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] hover:text-white whitespace-nowrap"
+            type="submit"
+            disabled={!peerDirectReady || connectCodeInput.length < 4}
+            className="rounded-lg bg-[#4F7DF3] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
-            {copiedRoomLink ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                Скопировано
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" />
-                Ссылка комнаты
-              </>
-            )}
+            Подключить
           </button>
+        </form>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3 lg:col-span-12">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
+            <span>
+              Код этого устройства: <strong className="font-mono text-sm text-[#F8FAFC]">{shortCode}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowQrBox((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#090A0F] px-2.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06]"
+            >
+              <QrCode className="h-3.5 w-3.5" />
+              {showQrBox ? 'Скрыть QR' : 'QR для телефона'}
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyConnectLink}
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#090A0F] px-2.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06]"
+            >
+              {copiedLink ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  Ссылка скопирована
+                </>
+              ) : (
+                <>
+                  <Link2 className="h-3.5 w-3.5" />
+                  Ссылка подключения
+                </>
+              )}
+            </button>
+          </div>
+
+          {connectFeedback && (
+            <p
+              role="status"
+              className={`text-xs ${
+                connectFeedback.type === 'error'
+                  ? 'text-rose-400'
+                  : connectFeedback.type === 'success'
+                  ? 'text-emerald-400'
+                  : 'text-[#94A3B8]'
+              }`}
+            >
+              {connectFeedback.text}
+            </p>
+          )}
         </div>
+
+        {showQrBox && connectQrSvg && (
+          <div className="flex flex-col items-center gap-3 rounded-lg border border-white/[0.08] bg-[#090A0F] p-4 sm:flex-row lg:col-span-12">
+            <div
+              className="h-32 w-32 shrink-0 overflow-hidden rounded-lg bg-white p-1"
+              dangerouslySetInnerHTML={{ __html: connectQrSvg }}
+            />
+            <div className="space-y-1 text-center sm:text-left">
+              <p className="text-sm font-medium text-[#F8FAFC]">
+                Отсканируйте камерой телефона
+              </p>
+              <p className="text-xs text-[#94A3B8]">
+                Телефон сразу откроет страницу и подключится к этому устройству автоматически без ввода кодов.
+              </p>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Main 2-column Workspace: Device List + File Dropzone */}
@@ -1173,12 +1423,17 @@ export const P2PTransferSection: React.FC = () => {
                 Доступные устройства
               </h2>
               <p className="text-xs text-[#94A3B8] tabular-nums">
-                Комната: <span className="font-mono text-[#E2E8F0]">{activeRoom}</span> · В сети: {peers.length}
+                Комната: <span className="font-mono text-[#E2E8F0]">{activeRoom}</span> · Найдено: {peers.length}
               </p>
             </div>
             <button
               type="button"
-              onClick={() => signalingRef.current?.broadcastPresence()}
+              onClick={() => {
+                signalingRef.current?.ensureConnected();
+                signalingRef.current?.broadcastWhoIsHere();
+                signalingRef.current?.broadcastPresence();
+                directClientRef.current?.ensureConnected();
+              }}
               aria-label="Обновить список устройств"
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
             >
@@ -1192,7 +1447,7 @@ export const P2PTransferSection: React.FC = () => {
                 Устройства пока не обнаружены
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-[#64748B]">
-                Откройте эту страницу на другом устройстве (или во второй вкладке) с кодом комнаты «{activeRoom}».
+                Откройте сайт на втором устройстве или введите его 4-значный код выше (или отсканируйте QR-код).
               </p>
             </div>
           ) : (
@@ -1200,6 +1455,7 @@ export const P2PTransferSection: React.FC = () => {
               {peers.map((peer) => {
                 const isSelected = selectedPeerId === peer.id;
                 const isMobile = /iOS|Android/i.test(peer.platform);
+                const isDirect = directClientRef.current?.hasDirectConnection(peer.id);
                 return (
                   <button
                     key={peer.id}
@@ -1224,8 +1480,13 @@ export const P2PTransferSection: React.FC = () => {
                           {peer.name}
                         </p>
                         <p className="text-xs text-[#94A3B8]">
-                          {peer.platform} ·{' '}
-                          {peer.source === 'local-tab' ? 'Этот браузер' : 'Сеть / Wi-Fi'}
+                          {peer.platform}
+                          {peer.shortCode ? ` · #${peer.shortCode}` : ''} ·{' '}
+                          {isDirect
+                            ? 'Прямое подключение'
+                            : peer.source === 'local-tab'
+                            ? 'Этот браузер'
+                            : 'Сеть / Wi-Fi'}
                         </p>
                       </div>
                     </div>
@@ -1413,12 +1674,19 @@ export const P2PTransferSection: React.FC = () => {
                             (p) => p.name === tr.peerName
                           );
                           if (targetPeer) {
-                            signalingRef.current?.send({
-                              type: 'transfer-cancel',
-                              transferId: tr.id,
-                              fromId: deviceId,
-                              toId: targetPeer.id,
-                            });
+                            if (directClientRef.current?.hasDirectConnection(targetPeer.id)) {
+                              directClientRef.current.sendMessage(targetPeer.id, {
+                                kind: 'direct-transfer-cancel',
+                                transferId: tr.id,
+                              });
+                            } else {
+                              signalingRef.current?.send({
+                                type: 'transfer-cancel',
+                                transferId: tr.id,
+                                fromId: deviceId,
+                                toId: targetPeer.id,
+                              });
+                            }
                           }
                           updateTransfer(tr.id, (prev) => ({
                             ...prev,
@@ -1453,144 +1721,6 @@ export const P2PTransferSection: React.FC = () => {
           </div>
         </div>
       )}
-
-      {/* Offline Zero-Internet Direct SDP Fallback */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#12151C]">
-        <button
-          type="button"
-          onClick={() => setShowManualMode((v) => !v)}
-          aria-expanded={showManualMode}
-          className="flex w-full items-center justify-between px-5 py-4 text-left text-sm font-medium text-[#CBD5E1] transition-colors hover:text-white"
-        >
-          <span>Прямое подключение по коду (если локальная сеть полностью без интернета)</span>
-          {showManualMode ? (
-            <ChevronUp className="h-4 w-4 text-[#94A3B8]" />
-          ) : (
-            <ChevronDown className="h-4 w-4 text-[#94A3B8]" />
-          )}
-        </button>
-
-        {showManualMode && (
-          <div className="space-y-4 border-t border-white/[0.08] px-5 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#090A0F] p-1">
-                <button
-                  type="button"
-                  onClick={() => setManualRole('sender')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-                    manualRole === 'sender'
-                      ? 'bg-[#4F7DF3] text-white'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  Я отправляю
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setManualRole('receiver')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-                    manualRole === 'receiver'
-                      ? 'bg-[#4F7DF3] text-white'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  Я принимаю
-                </button>
-              </div>
-              <span className="text-xs text-[#94A3B8]">{manualStatus}</span>
-            </div>
-
-            {manualRole === 'sender' ? (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={createManualOffer}
-                    className="rounded-lg bg-[#4F7DF3] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3D6AE0]"
-                  >
-                    1. Создать код предложения
-                  </button>
-                  <textarea
-                    readOnly
-                    rows={3}
-                    value={manualOfferText}
-                    placeholder="Здесь появится код для второго устройства..."
-                    aria-label="Код предложения"
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#090A0F] p-2.5 font-mono text-xs text-[#CBD5E1]"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={applyManualAnswer}
-                    disabled={!manualAnswerText.trim()}
-                    className="rounded-lg border border-white/[0.12] bg-[#090A0F] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] hover:bg-white/[0.06] disabled:opacity-40"
-                  >
-                    2. Применить ответ получателя
-                  </button>
-                  <textarea
-                    rows={3}
-                    value={manualAnswerText}
-                    onChange={(e) => setManualAnswerText(e.target.value)}
-                    placeholder="Вставьте сюда код ответа со второго устройства..."
-                    aria-label="Код ответа от получателя"
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#090A0F] p-2.5 font-mono text-xs text-[#E2E8F0]"
-                  />
-                </div>
-                {manualConnected && (
-                  <div className="md:col-span-2 flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
-                    <span className="text-xs text-emerald-300">
-                      Канал открыт. Выберите файлы выше и нажмите «Отправить напрямую».
-                    </span>
-                    <button
-                      type="button"
-                      disabled={selectedFiles.length === 0}
-                      onClick={sendViaManualChannel}
-                      className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
-                    >
-                      Отправить напрямую ({selectedFiles.length})
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={acceptManualOffer}
-                    disabled={!manualOfferText.trim()}
-                    className="rounded-lg bg-[#4F7DF3] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3D6AE0] disabled:opacity-40"
-                  >
-                    1. Принять код и создать ответ
-                  </button>
-                  <textarea
-                    rows={3}
-                    value={manualOfferText}
-                    onChange={(e) => setManualOfferText(e.target.value)}
-                    placeholder="Вставьте код предложения от отправителя..."
-                    aria-label="Входящий код предложения"
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#090A0F] p-2.5 font-mono text-xs text-[#E2E8F0]"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <span className="inline-block py-2 text-xs font-medium text-[#CBD5E1]">
-                    2. Скопируйте код ответа и передайте отправителю
-                  </span>
-                  <textarea
-                    readOnly
-                    rows={3}
-                    value={manualAnswerText}
-                    placeholder="Здесь появится код ответа..."
-                    aria-label="Сгенерированный код ответа"
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#090A0F] p-2.5 font-mono text-xs text-[#CBD5E1]"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
     </section>
   );
 };

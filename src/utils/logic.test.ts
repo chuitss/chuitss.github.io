@@ -18,9 +18,12 @@ import {
   encodeSubscribe,
 } from './mqttLite';
 import {
+  buildConnectUrl,
   formatBytes,
+  generateShortCode,
   IncomingFileAssembler,
   sanitizeRoomCode,
+  sanitizeShortCode,
   sliceBufferIntoChunks,
 } from './p2pProtocol';
 
@@ -173,4 +176,12 @@ test('p2pProtocol: chunks buffer and reassembles multiple files cleanly', () => 
   assert.equal(assembler.bytesReceived, 1000);
   assert.equal(assembler.completedFiles.length, 1);
   assert.equal(assembler.completedFiles[0].name, 'test.bin');
+});
+
+test('p2pProtocol: short code and one-step connect URL helpers', () => {
+  const code = generateShortCode();
+  assert.match(code, /^\d{4}$/);
+  assert.equal(sanitizeShortCode('ab-48 29!'), '4829');
+  const url = buildConnectUrl('https://chuitss.github.io/#p2p', '4829', 'home-lan');
+  assert.equal(url, 'https://chuitss.github.io/?connect=4829&room=home-lan#p2p');
 });
