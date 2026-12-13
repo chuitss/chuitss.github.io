@@ -1,5 +1,5 @@
 {
-  "name": "Nexus Hub — Игры и Инструменты",
+  "name": "chuits Hub",
   "description": "Минималистичный веб-портал для GitHub Pages: каталог ваших веб-игр, P2P-передача файлов с выбором устройства и генератор QR-кодов.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
