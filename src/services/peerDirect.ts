@@ -1,5 +1,5 @@
 import Peer, { DataConnection } from 'peerjs';
-import { FileDescriptor, generateShortCode } from '../utils/p2pProtocol';
+import { FileDescriptor } from '../utils/p2pProtocol';
 
 export type DirectChannelMessage =
   | {
@@ -35,19 +35,16 @@ export type DirectChannelMessage =
       frame: string;
     };
 
-export interface DirectBinaryPacket {
-  transferId: string;
-  chunk: ArrayBuffer;
-}
-
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 export class PeerDirectClient {
   private peer: Peer | null = null;
+  private peerJsId = '';
   private shortCode: string;
   private deviceId: string;
   private deviceName: string;
@@ -57,9 +54,8 @@ export class PeerDirectClient {
   private connsByDeviceId = new Map<string, DataConnection>();
   private deviceIdByConn = new Map<DataConnection, string>();
   private pendingConnectTimer: number | null = null;
-  private hasActiveConnectAttempt = false;
 
-  private onReady: (shortCode: string) => void;
+  private onReady: (shortCode: string, peerJsId: string) => void;
   private onStatusChange: (ready: boolean) => void;
   private onPeerConnected: (peer: {
     id: string;
@@ -70,14 +66,14 @@ export class PeerDirectClient {
   private onPeerDisconnected: (deviceId: string) => void;
   private onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
   private onBinary: (fromDeviceId: string, transferId: string, data: ArrayBuffer) => void;
-  private onError: (message: string) => void;
+  private onConnectIssue: (reason: 'unavailable' | 'timeout' | 'other') => void;
 
   constructor(opts: {
-    initialCode: string;
+    shortCode: string;
     deviceId: string;
     deviceName: string;
     platform: string;
-    onReady: (shortCode: string) => void;
+    onReady: (shortCode: string, peerJsId: string) => void;
     onStatusChange: (ready: boolean) => void;
     onPeerConnected: (peer: {
       id: string;
@@ -88,9 +84,9 @@ export class PeerDirectClient {
     onPeerDisconnected: (deviceId: string) => void;
     onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
     onBinary: (fromDeviceId: string, transferId: string, data: ArrayBuffer) => void;
-    onError: (message: string) => void;
+    onConnectIssue: (reason: 'unavailable' | 'timeout' | 'other') => void;
   }) {
-    this.shortCode = opts.initialCode;
+    this.shortCode = opts.shortCode;
     this.deviceId = opts.deviceId;
     this.deviceName = opts.deviceName;
     this.platform = opts.platform;
@@ -100,30 +96,29 @@ export class PeerDirectClient {
     this.onPeerDisconnected = opts.onPeerDisconnected;
     this.onMessage = opts.onMessage;
     this.onBinary = opts.onBinary;
-    this.onError = opts.onError;
+    this.onConnectIssue = opts.onConnectIssue;
 
-    this.initPeer(this.shortCode);
+    this.initPeer(`chuits-p2p-${this.shortCode}`, false);
   }
 
-  private initPeer(code: string) {
+  private initPeer(requestedPeerId: string, isFallbackId: boolean) {
     if (this.closed) return;
-    this.shortCode = code;
-    const peerId = `chuits-p2p-${code}`;
 
     try {
-      const peer = new Peer(peerId, {
+      const peer = new Peer(requestedPeerId, {
         config: { iceServers: ICE_SERVERS },
         debug: 0,
       });
       this.peer = peer;
 
-      peer.on('open', () => {
+      peer.on('open', (assignedId) => {
         if (this.closed) {
           peer.destroy();
           return;
         }
+        this.peerJsId = assignedId;
         this.onStatusChange(true);
-        this.onReady(this.shortCode);
+        this.onReady(this.shortCode, assignedId);
       });
 
       peer.on('connection', (conn) => {
@@ -147,9 +142,11 @@ export class PeerDirectClient {
 
       peer.on('error', (err) => {
         if (this.closed) return;
-        if (err.type === 'unavailable-id') {
+        if (err.type === 'unavailable-id' && !isFallbackId) {
+          // Keep the user-visible 4-digit code unchanged and register an auxiliary PeerJS ID
           peer.destroy();
-          this.initPeer(generateShortCode());
+          const auxId = `chuits-p2p-${this.shortCode}-${Math.random().toString(36).slice(2, 6)}`;
+          this.initPeer(auxId, true);
           return;
         }
         if (this.pendingConnectTimer) {
@@ -157,18 +154,18 @@ export class PeerDirectClient {
           this.pendingConnectTimer = null;
         }
         if (err.type === 'peer-unavailable') {
-          this.hasActiveConnectAttempt = false;
-          this.onError('Устройство с таким кодом не найдено в сети');
-          return;
-        }
-        if (this.hasActiveConnectAttempt) {
-          this.hasActiveConnectAttempt = false;
-          this.onError('Не удалось подключиться к устройству');
+          this.onConnectIssue('unavailable');
+        } else {
+          this.onConnectIssue('other');
         }
       });
     } catch {
       this.onStatusChange(false);
     }
+  }
+
+  public getPeerJsId(): string {
+    return this.peerJsId;
   }
 
   private attachConnection(conn: DataConnection) {
@@ -205,7 +202,6 @@ export class PeerDirectClient {
               window.clearTimeout(this.pendingConnectTimer);
               this.pendingConnectTimer = null;
             }
-            this.hasActiveConnectAttempt = false;
             this.deviceIdByConn.set(conn, parsed.deviceId);
             this.connsByDeviceId.set(parsed.deviceId, conn);
             this.onPeerConnected({
@@ -256,41 +252,32 @@ export class PeerDirectClient {
   }
 
   public connectToCode(targetCode: string) {
-    if (!this.peer || this.peer.destroyed) {
-      this.onError('Подключение ещё инициализируется, повторите через секунду');
-      return;
-    }
     const clean = targetCode.replace(/\D/g, '');
-    if (clean.length < 4) {
-      this.onError('Введите 4-значный код устройства');
-      return;
-    }
-    if (clean === this.shortCode) {
-      this.onError('Нельзя подключиться к этому же устройству');
-      return;
-    }
+    if (clean.length < 4 || clean === this.shortCode) return;
+    this.connectToPeerId(`chuits-p2p-${clean}`);
+  }
+
+  public connectToPeerId(targetPeerJsId: string) {
+    if (!this.peer || this.peer.destroyed || !targetPeerJsId) return;
+    if (targetPeerJsId === this.peerJsId) return;
 
     if (this.pendingConnectTimer) {
       window.clearTimeout(this.pendingConnectTimer);
     }
-    this.hasActiveConnectAttempt = true;
 
-    const conn = this.peer.connect(`chuits-p2p-${clean}`, { reliable: true });
+    const conn = this.peer.connect(targetPeerJsId, { reliable: true });
     this.attachConnection(conn);
 
     this.pendingConnectTimer = window.setTimeout(() => {
       this.pendingConnectTimer = null;
       if (this.closed || conn.open) return;
-      this.hasActiveConnectAttempt = false;
       try {
         conn.close();
       } catch {
         // Ignore
       }
-      this.onError(
-        'Прямое подключение по коду не ответило. Выберите устройство в списке слева, если оно уже обнаружено.'
-      );
-    }, 8000);
+      this.onConnectIssue('timeout');
+    }, 6500);
   }
 
   public hasDirectConnection(deviceId: string): boolean {

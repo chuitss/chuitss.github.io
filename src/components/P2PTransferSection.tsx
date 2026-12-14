@@ -23,6 +23,8 @@ import {
 } from '../services/p2pSignaling';
 import { DirectChannelMessage, PeerDirectClient } from '../services/peerDirect';
 import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
   buildConnectUrl,
   CHUNK_SIZE_BYTES,
   ControlFrame,
@@ -43,6 +45,7 @@ interface PendingIncomingRequest {
   transferId: string;
   fromId: string;
   fromName: string;
+  fromShortCode?: string;
   files: FileDescriptor[];
   totalSize: number;
   transport: 'room' | 'direct';
@@ -147,11 +150,9 @@ export const P2PTransferSection: React.FC = () => {
   const [deviceName, setDeviceName] = useState<string>(() =>
     getInitialDeviceName(platform)
   );
-  const [lanChannel, setLanChannel] = useState<string | null>(() =>
-    sessionStorage.getItem('chuits_lan_channel')
-  );
   const [brokerStatus, setBrokerStatus] = useState<BrokerStatus>('connecting');
   const [roomPeers, setRoomPeers] = useState<PeerDevice[]>([]);
+  const [codePeers, setCodePeers] = useState<PeerDevice[]>([]);
   const [directPeers, setDirectPeers] = useState<PeerDevice[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -166,6 +167,15 @@ export const P2PTransferSection: React.FC = () => {
   const signalingRef = useRef<P2PSignalingClient | null>(null);
   const directClientRef = useRef<PeerDirectClient | null>(null);
   const autoConnectDoneRef = useRef(false);
+  const peerShortCodeMapRef = useRef<Map<string, string>>(new Map());
+  const deviceNameRef = useRef(deviceName);
+  deviceNameRef.current = deviceName;
+
+  const pendingPairingRef = useRef<{
+    targetCode: string;
+    timeoutId: number;
+    retryIds: number[];
+  } | null>(null);
 
   const shortCodeRef = useRef(shortCode);
   shortCodeRef.current = shortCode;
@@ -175,11 +185,14 @@ export const P2PTransferSection: React.FC = () => {
     for (const p of roomPeers) {
       if (p.id !== deviceId) map.set(p.id, p);
     }
+    for (const cp of codePeers) {
+      if (cp.id !== deviceId) map.set(cp.id, cp);
+    }
     for (const dp of directPeers) {
       if (dp.id !== deviceId) map.set(dp.id, dp);
     }
     return Array.from(map.values());
-  }, [roomPeers, directPeers, deviceId]);
+  }, [roomPeers, codePeers, directPeers, deviceId]);
 
   const peersRef = useRef<PeerDevice[]>([]);
   peersRef.current = peers;
@@ -194,6 +207,14 @@ export const P2PTransferSection: React.FC = () => {
   const transferSpeedRef = useRef<Map<string, { lastTs: number; lastBytes: number }>>(
     new Map()
   );
+
+  const clearPendingPairing = useCallback(() => {
+    const curr = pendingPairingRef.current;
+    if (!curr) return;
+    window.clearTimeout(curr.timeoutId);
+    curr.retryIds.forEach((id) => window.clearTimeout(id));
+    pendingPairingRef.current = null;
+  }, []);
 
   const updateTransfer = useCallback(
     (id: string, updater: (prev: TransferRecord) => TransferRecord) => {
@@ -575,6 +596,98 @@ export const P2PTransferSection: React.FC = () => {
     [deviceId, updateTransfer]
   );
 
+  const sendToTarget = useCallback(
+    (toId: string, msg: Parameters<P2PSignalingClient['send']>[0]) => {
+      const targetCode = peerShortCodeMapRef.current.get(toId);
+      signalingRef.current?.sendToPeer(targetCode, msg);
+    },
+    []
+  );
+
+  const streamFilesViaMqttRelay = useCallback(
+    async (transferId: string, toId: string, files: File[]) => {
+      updateTransfer(transferId, (t) => ({
+        ...t,
+        status: 'transferring',
+        routeLabel: 'Релейный канал',
+      }));
+
+      let totalSent = 0;
+      const startTs = Date.now();
+      const RELAY_CHUNK_SIZE = 20 * 1024; // 20 KB binary -> ~27 KB base64 JSON
+
+      try {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const startFrame: ControlFrame = {
+            kind: 'file-start',
+            fileIndex: i,
+            name: file.name,
+            size: file.size,
+            mime: file.type || 'application/octet-stream',
+          };
+          sendToTarget(toId, {
+            type: 'ws-frame',
+            transferId,
+            fromId: deviceId,
+            toId,
+            frame: JSON.stringify(startFrame),
+          });
+
+          const buffer = await file.arrayBuffer();
+          const chunks = sliceBufferIntoChunks(buffer, RELAY_CHUNK_SIZE);
+          for (const chunk of chunks) {
+            sendToTarget(toId, {
+              type: 'ws-chunk',
+              transferId,
+              fromId: deviceId,
+              toId,
+              dataB64: arrayBufferToBase64(chunk),
+            });
+            totalSent += chunk.byteLength;
+            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
+            updateTransfer(transferId, (t) => ({
+              ...t,
+              bytesTransferred: totalSent,
+              speedBps: totalSent / dt,
+            }));
+            await new Promise((r) => window.setTimeout(r, 20));
+          }
+
+          sendToTarget(toId, {
+            type: 'ws-frame',
+            transferId,
+            fromId: deviceId,
+            toId,
+            frame: JSON.stringify({ kind: 'file-end', fileIndex: i } satisfies ControlFrame),
+          });
+        }
+
+        sendToTarget(toId, {
+          type: 'ws-frame',
+          transferId,
+          fromId: deviceId,
+          toId,
+          frame: JSON.stringify({ kind: 'transfer-complete' } satisfies ControlFrame),
+        });
+
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'completed',
+          bytesTransferred: t.totalSize,
+        }));
+        pendingSendFilesRef.current.delete(transferId);
+      } catch (err) {
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'error',
+          errorMessage: err instanceof Error ? err.message : 'Ошибка передачи',
+        }));
+      }
+    },
+    [deviceId, sendToTarget, updateTransfer]
+  );
+
   const startSenderWebRTC = useCallback(
     async (transferId: string, toId: string) => {
       if (pcMapRef.current.has(transferId)) return;
@@ -586,33 +699,27 @@ export const P2PTransferSection: React.FC = () => {
 
       const peerSource = transferPeerSourceRef.current.get(transferId) || 'network';
       let opened = false;
+      let fallbackTriggered = false;
 
-      const fallbackTimer = window.setTimeout(() => {
-        if (opened) return;
-        if (peerSource === 'local-tab') {
-          cleanupPeerConnection(transferId);
-          streamFilesViaBroadcast(transferId, toId, files);
-        }
-      }, 2000);
-
-      const networkTimeout = window.setTimeout(() => {
-        if (opened || peerSource === 'local-tab') return;
+      const triggerFallback = () => {
+        if (opened || fallbackTriggered) return;
+        fallbackTriggered = true;
         cleanupPeerConnection(transferId);
-        updateTransfer(transferId, (t) =>
-          t.status === 'completed'
-            ? t
-            : {
-                ...t,
-                status: 'error',
-                errorMessage:
-                  'Таймаут P2P-канала. Попробуйте подключиться в 1 шаг по 4-значному коду или QR.',
-              }
-        );
-      }, 14000);
+        if (peerSource === 'local-tab') {
+          streamFilesViaBroadcast(transferId, toId, files);
+        } else {
+          streamFilesViaMqttRelay(transferId, toId, files);
+        }
+      };
+
+      const fallbackTimer = window.setTimeout(
+        triggerFallback,
+        peerSource === 'local-tab' ? 2000 : 6000
+      );
 
       pc.onicecandidate = (e) => {
         if (e.candidate) {
-          signalingRef.current?.send({
+          sendToTarget(toId, {
             type: 'rtc-ice',
             transferId,
             fromId: deviceId,
@@ -625,17 +732,7 @@ export const P2PTransferSection: React.FC = () => {
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed' && !opened) {
           window.clearTimeout(fallbackTimer);
-          window.clearTimeout(networkTimeout);
-          if (peerSource === 'local-tab') {
-            cleanupPeerConnection(transferId);
-            streamFilesViaBroadcast(transferId, toId, files);
-          } else {
-            updateTransfer(transferId, (t) =>
-              t.status === 'completed'
-                ? t
-                : { ...t, status: 'error', errorMessage: 'Не удалось установить прямое соединение' }
-            );
-          }
+          triggerFallback();
         }
       };
 
@@ -644,15 +741,15 @@ export const P2PTransferSection: React.FC = () => {
       dcMapRef.current.set(transferId, dc);
 
       dc.onopen = () => {
+        if (fallbackTriggered) return;
         opened = true;
         window.clearTimeout(fallbackTimer);
-        window.clearTimeout(networkTimeout);
         streamFilesOverChannel(transferId, dc, files, pc);
       };
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      signalingRef.current?.send({
+      sendToTarget(toId, {
         type: 'rtc-offer',
         transferId,
         fromId: deviceId,
@@ -663,36 +760,103 @@ export const P2PTransferSection: React.FC = () => {
     [
       cleanupPeerConnection,
       deviceId,
+      sendToTarget,
       streamFilesOverChannel,
       streamFilesViaBroadcast,
-      updateTransfer,
+      streamFilesViaMqttRelay,
     ]
+  );
+
+  const startPairingWithCode = useCallback(
+    (rawCode: string) => {
+      const clean = sanitizeShortCode(rawCode);
+      if (clean.length < 4) {
+        setConnectFeedback({
+          type: 'error',
+          text: 'Введите 4-значный код второго устройства',
+        });
+        return;
+      }
+      if (clean === shortCodeRef.current) {
+        setConnectFeedback({
+          type: 'error',
+          text: 'Нельзя подключиться к этому же устройству',
+        });
+        return;
+      }
+
+      clearPendingPairing();
+
+      // If already discovered in list, select immediately while also establishing link
+      const existingPeer = peersRef.current.find((p) => p.shortCode === clean);
+      if (existingPeer) {
+        setSelectedPeerId(existingPeer.id);
+        setConnectFeedback({
+          type: 'success',
+          text: `Устройство «${existingPeer.name}» выбрано`,
+        });
+        directClientRef.current?.connectToCode(clean);
+        return;
+      }
+
+      setConnectFeedback({
+        type: 'info',
+        text: `Поиск устройства ${clean}...`,
+      });
+
+      const sendKnock = () => {
+        signalingRef.current?.ensureConnected();
+        signalingRef.current?.knockCode(clean, directClientRef.current?.getPeerJsId());
+      };
+
+      // Dual-engine pairing: PeerJS direct + MQTT code rendezvous with retries
+      directClientRef.current?.connectToCode(clean);
+      sendKnock();
+
+      const retryIds = [
+        window.setTimeout(sendKnock, 1000),
+        window.setTimeout(sendKnock, 2500),
+        window.setTimeout(sendKnock, 4500),
+      ];
+
+      const timeoutId = window.setTimeout(() => {
+        pendingPairingRef.current = null;
+        setConnectFeedback({
+          type: 'error',
+          text: `Устройство с кодом ${clean} не найдено. Проверьте код и убедитесь, что вкладка открыта на втором устройстве.`,
+        });
+      }, 8500);
+
+      pendingPairingRef.current = {
+        targetCode: clean,
+        timeoutId,
+        retryIds,
+      };
+    },
+    [clearPendingPairing]
   );
 
   // Initialize PeerJS 1-step direct connection client
   useEffect(() => {
     const direct = new PeerDirectClient({
-      initialCode: shortCode,
+      shortCode: shortCodeRef.current,
       deviceId,
-      deviceName,
+      deviceName: deviceNameRef.current,
       platform,
-      onReady: (assignedCode) => {
-        sessionStorage.setItem('chuits_p2p_short_code', assignedCode);
-        setShortCode(assignedCode);
-        signalingRef.current?.updateShortCode(assignedCode);
-        if (initialConnectTarget && !autoConnectDoneRef.current) {
-          autoConnectDoneRef.current = true;
-          if (initialConnectTarget !== assignedCode) {
-            setConnectFeedback({
-              type: 'info',
-              text: `Подключение к устройству ${initialConnectTarget}...`,
-            });
-            direct.connectToCode(initialConnectTarget);
-          }
-        }
+      onReady: () => {
+        setPeerDirectReady(true);
       },
       onStatusChange: (ready) => setPeerDirectReady(ready),
       onPeerConnected: (peer) => {
+        if (peer.shortCode) {
+          peerShortCodeMapRef.current.set(peer.id, peer.shortCode);
+        }
+        if (
+          pendingPairingRef.current &&
+          peer.shortCode === pendingPairingRef.current.targetCode
+        ) {
+          clearPendingPairing();
+        }
         setDirectPeers((prev) =>
           mergePeerList(prev, {
             id: peer.id,
@@ -705,14 +869,14 @@ export const P2PTransferSection: React.FC = () => {
         setSelectedPeerId((curr) => curr || peer.id);
         setConnectFeedback({
           type: 'success',
-          text: `Устройство «${peer.name}» подключено напрямую`,
+          text: `Устройство «${peer.name}» подключено`,
         });
       },
       onPeerDisconnected: (remoteId) => {
         setDirectPeers((prev) => prev.filter((p) => p.id !== remoteId));
       },
-      onError: (message) => {
-        setConnectFeedback({ type: 'error', text: message });
+      onConnectIssue: () => {
+        // Unified timeout inside pendingPairingRef reports an error only if MQTT also failed
       },
       onMessage: (fromDeviceId, msg: DirectChannelMessage) => {
         if (msg.kind === 'direct-transfer-request') {
@@ -805,12 +969,13 @@ export const P2PTransferSection: React.FC = () => {
     window.addEventListener('online', handleWake);
 
     return () => {
+      clearPendingPairing();
       document.removeEventListener('visibilitychange', handleWake);
       window.removeEventListener('online', handleWake);
       direct.destroy();
       directClientRef.current = null;
     };
-  }, [deviceId, initialConnectTarget, platform, streamFilesViaDirectClient, updateTransfer]);
+  }, [clearPendingPairing, deviceId, platform, streamFilesViaDirectClient, updateTransfer]);
 
   // Generate QR SVG for 1-step direct connection
   const connectUrl = useMemo(
@@ -829,32 +994,23 @@ export const P2PTransferSection: React.FC = () => {
       .catch(() => {});
   }, [connectUrl, showQrBox]);
 
+  // Initialize discovery signaling client immediately on mount
   useEffect(() => {
-    if (lanChannel) return;
-    let active = true;
-    detectLanChannel().then((ch) => {
-      if (active) setLanChannel(ch);
-    });
-    return () => {
-      active = false;
-    };
-  }, [lanChannel]);
-
-  // Initialize silent LAN/browser discovery signaling client
-  useEffect(() => {
-    if (!lanChannel) return;
-    setRoomPeers([]);
-    setSelectedPeerId(null);
+    const initialChannel =
+      sessionStorage.getItem('chuits_lan_channel') || DEFAULT_LAN_CHANNEL;
 
     const client = new P2PSignalingClient({
-      roomCode: lanChannel,
+      roomCode: initialChannel,
       deviceId,
-      deviceName,
+      deviceName: deviceNameRef.current,
       platform,
       shortCode: shortCodeRef.current,
       onStatusChange: (status) => setBrokerStatus(status),
       onSignal: async (msg, source) => {
         if (msg.type === 'presence') {
+          if (msg.shortCode) {
+            peerShortCodeMapRef.current.set(msg.fromId, msg.shortCode);
+          }
           setRoomPeers((prev) =>
             mergePeerList(prev, {
               id: msg.fromId,
@@ -864,24 +1020,97 @@ export const P2PTransferSection: React.FC = () => {
               source,
             })
           );
-          if (initialConnectTarget && msg.shortCode === initialConnectTarget) {
-            setSelectedPeerId((curr) => curr || msg.fromId);
+          if (
+            pendingPairingRef.current &&
+            msg.shortCode === pendingPairingRef.current.targetCode
+          ) {
+            clearPendingPairing();
+            setSelectedPeerId(msg.fromId);
+            setConnectFeedback({
+              type: 'success',
+              text: `Устройство «${msg.name}» подключено`,
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'code-knock') {
+          if (msg.targetCode !== shortCodeRef.current) return;
+          if (msg.shortCode) {
+            peerShortCodeMapRef.current.set(msg.fromId, msg.shortCode);
+          }
+          setCodePeers((prev) =>
+            mergePeerList(prev, {
+              id: msg.fromId,
+              name: msg.name,
+              platform: msg.platform,
+              shortCode: msg.shortCode,
+              source,
+            })
+          );
+          client.sendToPeer(msg.shortCode, {
+            type: 'code-ack',
+            fromId: deviceId,
+            toId: msg.fromId,
+            name: deviceNameRef.current.trim() || platform,
+            platform,
+            shortCode: shortCodeRef.current,
+            peerJsId: directClientRef.current?.getPeerJsId(),
+          });
+          return;
+        }
+
+        if (msg.type === 'code-ack') {
+          if (msg.toId !== deviceId) return;
+          if (msg.shortCode) {
+            peerShortCodeMapRef.current.set(msg.fromId, msg.shortCode);
+          }
+          if (
+            pendingPairingRef.current &&
+            msg.shortCode === pendingPairingRef.current.targetCode
+          ) {
+            clearPendingPairing();
+          }
+          setCodePeers((prev) =>
+            mergePeerList(prev, {
+              id: msg.fromId,
+              name: msg.name,
+              platform: msg.platform,
+              shortCode: msg.shortCode,
+              source,
+            })
+          );
+          setSelectedPeerId(msg.fromId);
+          setConnectFeedback({
+            type: 'success',
+            text: `Устройство «${msg.name}» подключено`,
+          });
+          if (
+            msg.peerJsId &&
+            !directClientRef.current?.hasDirectConnection(msg.fromId)
+          ) {
+            directClientRef.current?.connectToPeerId(msg.peerJsId);
           }
           return;
         }
 
         if (msg.type === 'leave') {
           setRoomPeers((prev) => prev.filter((p) => p.id !== msg.fromId));
+          setCodePeers((prev) => prev.filter((p) => p.id !== msg.fromId));
           return;
         }
 
         if ('toId' in msg && msg.toId !== deviceId) return;
 
         if (msg.type === 'transfer-request') {
+          if (msg.fromShortCode) {
+            peerShortCodeMapRef.current.set(msg.fromId, msg.fromShortCode);
+          }
           setIncomingRequest({
             transferId: msg.transferId,
             fromId: msg.fromId,
             fromName: msg.fromName,
+            fromShortCode: msg.fromShortCode,
             files: msg.files,
             totalSize: msg.totalSize,
             transport: 'room',
@@ -931,7 +1160,7 @@ export const P2PTransferSection: React.FC = () => {
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          signalingRef.current?.send({
+          sendToTarget(msg.fromId, {
             type: 'rtc-answer',
             transferId: msg.transferId,
             fromId: deviceId,
@@ -965,7 +1194,9 @@ export const P2PTransferSection: React.FC = () => {
           return;
         }
 
-        if (msg.type === 'bc-frame') {
+        if (msg.type === 'bc-frame' || msg.type === 'ws-frame') {
+          const routeLabel =
+            msg.type === 'bc-frame' ? 'Локальный канал (браузер)' : 'Релейный канал';
           let assembler = assemblersRef.current.get(msg.transferId);
           if (!assembler) {
             assembler = new IncomingFileAssembler(0);
@@ -973,7 +1204,7 @@ export const P2PTransferSection: React.FC = () => {
           }
           updateTransfer(msg.transferId, (t) =>
             t.status === 'connecting'
-              ? { ...t, status: 'transferring', routeLabel: 'Локальный канал (браузер)' }
+              ? { ...t, status: 'transferring', routeLabel }
               : t
           );
           try {
@@ -990,7 +1221,7 @@ export const P2PTransferSection: React.FC = () => {
                 ...t,
                 status: 'completed',
                 bytesTransferred: t.totalSize,
-                routeLabel: 'Локальный канал (браузер)',
+                routeLabel,
                 receivedFiles: results,
               }));
               cleanupPeerConnection(msg.transferId);
@@ -1001,10 +1232,12 @@ export const P2PTransferSection: React.FC = () => {
           return;
         }
 
-        if (msg.type === 'bc-chunk') {
+        if (msg.type === 'bc-chunk' || msg.type === 'ws-chunk') {
           const assembler = assemblersRef.current.get(msg.transferId);
           if (assembler) {
-            const bytes = assembler.pushBinaryChunk(msg.data);
+            const rawBuf =
+              msg.type === 'bc-chunk' ? msg.data : base64ToArrayBuffer(msg.dataB64);
+            const bytes = assembler.pushBinaryChunk(rawBuf);
             updateTransfer(msg.transferId, (t) => ({
               ...t,
               status: 'transferring',
@@ -1016,6 +1249,13 @@ export const P2PTransferSection: React.FC = () => {
     });
 
     signalingRef.current = client;
+
+    // Resolve LAN IP channel in background without blocking initial connection
+    detectLanChannel().then((ch) => {
+      if (ch !== initialChannel) {
+        client.setLanRoom(ch);
+      }
+    });
 
     const pruneTimer = window.setInterval(() => {
       const cutoff = Date.now() - 9000;
@@ -1034,14 +1274,22 @@ export const P2PTransferSection: React.FC = () => {
       signalingRef.current = null;
     };
   }, [
-    lanChannel,
     cleanupPeerConnection,
+    clearPendingPairing,
     deviceId,
-    initialConnectTarget,
     platform,
+    sendToTarget,
     startSenderWebRTC,
     updateTransfer,
   ]);
+
+  // Trigger 1-step auto-connect from QR / ?connect= link as soon as either network engine is ready
+  useEffect(() => {
+    if (!initialConnectTarget || autoConnectDoneRef.current) return;
+    if (!peerDirectReady && brokerStatus !== 'connected') return;
+    autoConnectDoneRef.current = true;
+    startPairingWithCode(initialConnectTarget);
+  }, [brokerStatus, initialConnectTarget, peerDirectReady, startPairingWithCode]);
 
   // Keep device name synced
   useEffect(() => {
@@ -1053,23 +1301,7 @@ export const P2PTransferSection: React.FC = () => {
 
   const handleConnectByCode = (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = sanitizeShortCode(connectCodeInput);
-    if (clean.length < 4) {
-      setConnectFeedback({
-        type: 'error',
-        text: 'Введите 4-значный код второго устройства',
-      });
-      return;
-    }
-    const matchingRoomPeer = peers.find((p) => p.shortCode === clean);
-    if (matchingRoomPeer) {
-      setSelectedPeerId(matchingRoomPeer.id);
-    }
-    setConnectFeedback({
-      type: 'info',
-      text: `Подключение к устройству ${clean}...`,
-    });
-    directClientRef.current?.connectToCode(clean);
+    startPairingWithCode(connectCodeInput);
   };
 
   const handleCopyConnectLink = async () => {
@@ -1118,9 +1350,9 @@ export const P2PTransferSection: React.FC = () => {
       ...prev,
     ]);
 
-    const directOpen = directClientRef.current?.hasDirectConnection(targetPeer.id);
-    if (directOpen) {
-      directClientRef.current?.sendMessage(targetPeer.id, {
+    const sentDirect =
+      directClientRef.current?.hasDirectConnection(targetPeer.id) &&
+      directClientRef.current.sendMessage(targetPeer.id, {
         kind: 'direct-transfer-request',
         transferId,
         fromId: deviceId,
@@ -1128,12 +1360,17 @@ export const P2PTransferSection: React.FC = () => {
         files: descriptors,
         totalSize,
       });
-    } else {
-      signalingRef.current?.send({
+
+    if (!sentDirect) {
+      if (targetPeer.shortCode) {
+        peerShortCodeMapRef.current.set(targetPeer.id, targetPeer.shortCode);
+      }
+      sendToTarget(targetPeer.id, {
         type: 'transfer-request',
         transferId,
         fromId: deviceId,
         fromName: deviceName.trim() || platform,
+        fromShortCode: shortCodeRef.current,
         toId: targetPeer.id,
         files: descriptors,
         totalSize,
@@ -1147,6 +1384,10 @@ export const P2PTransferSection: React.FC = () => {
     if (!incomingRequest) return;
     const req = incomingRequest;
     setIncomingRequest(null);
+
+    if (req.fromShortCode) {
+      peerShortCodeMapRef.current.set(req.fromId, req.fromShortCode);
+    }
 
     setTransfers((prev) => [
       {
@@ -1176,7 +1417,7 @@ export const P2PTransferSection: React.FC = () => {
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
-        signalingRef.current?.send({
+        sendToTarget(req.fromId, {
           type: 'rtc-ice',
           transferId: req.transferId,
           fromId: deviceId,
@@ -1191,7 +1432,7 @@ export const P2PTransferSection: React.FC = () => {
       setupReceiverDataChannel(req.transferId, ev.channel, pc, req.totalSize);
     };
 
-    signalingRef.current?.send({
+    sendToTarget(req.fromId, {
       type: 'transfer-accept',
       transferId: req.transferId,
       fromId: deviceId,
@@ -1209,7 +1450,7 @@ export const P2PTransferSection: React.FC = () => {
         transferId: req.transferId,
       });
     } else {
-      signalingRef.current?.send({
+      sendToTarget(req.fromId, {
         type: 'transfer-decline',
         transferId: req.transferId,
         fromId: deviceId,
@@ -1337,7 +1578,7 @@ export const P2PTransferSection: React.FC = () => {
           </div>
           <button
             type="submit"
-            disabled={!peerDirectReady || connectCodeInput.length < 4}
+            disabled={(!peerDirectReady && brokerStatus !== 'connected') || connectCodeInput.length < 4}
             className="rounded-lg bg-[#4F7DF3] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#3D6AE0] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             Подключить
@@ -1664,7 +1905,7 @@ export const P2PTransferSection: React.FC = () => {
                                 transferId: tr.id,
                               });
                             } else {
-                              signalingRef.current?.send({
+                              sendToTarget(targetPeer.id, {
                                 type: 'transfer-cancel',
                                 transferId: tr.id,
                                 fromId: deviceId,

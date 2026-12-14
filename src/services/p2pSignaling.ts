@@ -26,10 +26,29 @@ export type SignalPayload =
       fromId: string;
     }
   | {
+      type: 'code-knock';
+      fromId: string;
+      name: string;
+      platform: string;
+      shortCode: string;
+      peerJsId?: string;
+      targetCode: string;
+    }
+  | {
+      type: 'code-ack';
+      fromId: string;
+      toId: string;
+      name: string;
+      platform: string;
+      shortCode: string;
+      peerJsId?: string;
+    }
+  | {
       type: 'transfer-request';
       transferId: string;
       fromId: string;
       fromName: string;
+      fromShortCode?: string;
       toId: string;
       files: FileDescriptor[];
       totalSize: number;
@@ -86,6 +105,20 @@ export type SignalPayload =
       fromId: string;
       toId: string;
       data: ArrayBuffer;
+    }
+  | {
+      type: 'ws-frame';
+      transferId: string;
+      fromId: string;
+      toId: string;
+      frame: string;
+    }
+  | {
+      type: 'ws-chunk';
+      transferId: string;
+      fromId: string;
+      toId: string;
+      dataB64: string;
     };
 
 export type SignalEnvelope = SignalPayload & { msgId?: string };
@@ -124,6 +157,7 @@ export class P2PSignalingClient {
   private presenceTimer: number | null = null;
   private closed = false;
   private seenMsgIds = new Set<string>();
+  private subPacketId = 1;
 
   // PeerJS Room Relay (port 443 fallback when MQTT is blocked on mobile/LAN)
   private roomPeer: Peer | null = null;
@@ -182,6 +216,14 @@ export class P2PSignalingClient {
     return `chuits-hub/p2p/v1/${this.roomCode}`;
   }
 
+  private get codeTopic(): string {
+    return `chuits-hub/code/v1/${this.shortCode}`;
+  }
+
+  private topicForCode(code: string): string {
+    return `chuits-hub/code/v1/${code}`;
+  }
+
   private get hubId(): string {
     const safeRoom = this.roomCode.replace(/[^a-z0-9_-]/gi, '').slice(0, 20) || 'lan';
     return `chuits-dir-${safeRoom}`;
@@ -195,7 +237,10 @@ export class P2PSignalingClient {
       (this.hubPeer !== null && !this.hubPeer.destroyed);
     if (anyMqtt || anyPeerRelay) {
       this.onStatusChange('connected');
-    } else if (this.brokers.some((b) => b.ws?.readyState === WebSocket.CONNECTING) || this.roomPeerReady) {
+    } else if (
+      this.brokers.some((b) => b.ws?.readyState === WebSocket.CONNECTING) ||
+      this.roomPeerReady
+    ) {
       this.onStatusChange('connecting');
     } else {
       this.onStatusChange('local-only');
@@ -207,7 +252,7 @@ export class P2PSignalingClient {
     if (msg.msgId) {
       if (this.seenMsgIds.has(msg.msgId)) return;
       this.seenMsgIds.add(msg.msgId);
-      if (this.seenMsgIds.size > 800) {
+      if (this.seenMsgIds.size > 1200) {
         const first = this.seenMsgIds.values().next().value;
         if (first) this.seenMsgIds.delete(first);
       }
@@ -224,7 +269,8 @@ export class P2PSignalingClient {
   private initBroadcastChannel() {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
-      this.bc = new BroadcastChannel(`nexus-p2p-${this.roomCode}`);
+      // Fixed channel name so tabs in the same browser always discover each other
+      this.bc = new BroadcastChannel('chuits-p2p-bc');
       this.bc.onmessage = (event) => {
         const data = event.data as SignalEnvelope | undefined;
         if (data) this.handleIncoming(data, 'local-tab');
@@ -245,6 +291,14 @@ export class P2PSignalingClient {
       reconnectTimer: null,
     }));
     this.brokers.forEach((slot) => this.connectBrokerSlot(slot));
+  }
+
+  private subscribeSlot(slot: BrokerSlot) {
+    if (!slot.ws || slot.ws.readyState !== WebSocket.OPEN || !slot.connected) return;
+    slot.ws.send(encodeSubscribe(this.subPacketId++, this.topic));
+    if (this.shortCode) {
+      slot.ws.send(encodeSubscribe(this.subPacketId++, this.codeTopic));
+    }
   }
 
   private connectBrokerSlot(slot: BrokerSlot) {
@@ -294,7 +348,7 @@ export class P2PSignalingClient {
             if (pkt.returnCode === 0) {
               slot.connected = true;
               this.recomputeStatus();
-              ws.send(encodeSubscribe(1, this.topic));
+              this.subscribeSlot(slot);
               this.broadcastWhoIsHere();
               this.broadcastPresence();
               if (slot.pingTimer) window.clearInterval(slot.pingTimer);
@@ -331,7 +385,7 @@ export class P2PSignalingClient {
           if (slot.reconnectTimer) window.clearTimeout(slot.reconnectTimer);
           slot.reconnectTimer = window.setTimeout(() => {
             this.connectBrokerSlot(slot);
-          }, 3500);
+          }, 3000);
         }
       };
     } catch {
@@ -446,7 +500,6 @@ export class P2PSignalingClient {
         this.hubMembers.add(memberConn);
         memberConn.on('data', (raw) => {
           if (typeof raw !== 'string') return;
-          // Relay to all other connected members AND process locally
           this.hubMembers.forEach((other) => {
             if (other !== memberConn && other.open) {
               try {
@@ -470,7 +523,6 @@ export class P2PSignalingClient {
 
       hub.on('error', (err) => {
         if (err.type === 'unavailable-id') {
-          // Another peer won the race to become hub; connect to them!
           hub.destroy();
           this.hubPeer = null;
           window.setTimeout(() => this.connectToRoomHub(), 250);
@@ -479,6 +531,16 @@ export class P2PSignalingClient {
     } catch {
       this.hubPeer = null;
     }
+  }
+
+  public setLanRoom(newRoom: string) {
+    if (!newRoom || newRoom === this.roomCode) return;
+    this.roomCode = newRoom;
+    for (const slot of this.brokers) {
+      this.subscribeSlot(slot);
+    }
+    this.broadcastWhoIsHere();
+    this.broadcastPresence();
   }
 
   public ensureConnected() {
@@ -503,6 +565,9 @@ export class P2PSignalingClient {
   public updateShortCode(newCode: string) {
     if (this.shortCode === newCode) return;
     this.shortCode = newCode;
+    for (const slot of this.brokers) {
+      this.subscribeSlot(slot);
+    }
     this.broadcastPresence();
   }
 
@@ -524,7 +589,32 @@ export class P2PSignalingClient {
     });
   }
 
+  public knockCode(targetCode: string, peerJsId?: string) {
+    const clean = targetCode.replace(/\D/g, '');
+    if (clean.length < 4) return;
+    this.sendToTopics([this.topic, this.topicForCode(clean)], {
+      type: 'code-knock',
+      fromId: this.deviceId,
+      name: this.deviceName,
+      platform: this.platform,
+      shortCode: this.shortCode,
+      peerJsId,
+      targetCode: clean,
+    });
+  }
+
+  public sendToPeer(targetShortCode: string | undefined, msg: SignalPayload) {
+    const topics = targetShortCode
+      ? [this.topicForCode(targetShortCode)]
+      : [this.topic];
+    this.sendToTopics(topics, msg);
+  }
+
   public send(msg: SignalPayload) {
+    this.sendToTopics([this.topic], msg);
+  }
+
+  private sendToTopics(topics: string[], msg: SignalPayload) {
     const envelope: SignalEnvelope = {
       ...msg,
       msgId: `${this.deviceId.slice(-4)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -541,10 +631,12 @@ export class P2PSignalingClient {
 
     for (const slot of this.brokers) {
       if (slot.ws && slot.ws.readyState === WebSocket.OPEN && slot.connected) {
-        try {
-          slot.ws.send(encodePublish(this.topic, serialized));
-        } catch {
-          // Ignore
+        for (const t of topics) {
+          try {
+            slot.ws.send(encodePublish(t, serialized));
+          } catch {
+            // Ignore
+          }
         }
       }
     }

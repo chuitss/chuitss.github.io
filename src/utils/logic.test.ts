@@ -18,6 +18,8 @@ import {
   encodeSubscribe,
 } from './mqttLite';
 import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
   buildConnectUrl,
   formatBytes,
   generateShortCode,
@@ -187,4 +189,9 @@ test('p2pProtocol: short code and one-step connect URL helpers', () => {
   assert.equal(sanitizeShortCode('ab-48 29!'), '4829');
   const url = buildConnectUrl('https://chuitss.github.io/#p2p', '4829');
   assert.equal(url, 'https://chuitss.github.io/?connect=4829#p2p');
+
+  const src = new Uint8Array([0, 1, 2, 127, 128, 254, 255]);
+  const b64 = arrayBufferToBase64(src.buffer);
+  const restored = new Uint8Array(base64ToArrayBuffer(b64));
+  assert.deepEqual(Array.from(restored), Array.from(src));
 });
