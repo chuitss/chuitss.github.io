@@ -5,6 +5,7 @@ export interface GameItem {
   genre: string;
   description: string;
   openMode: 'embed' | 'tab';
+  isBuiltIn?: boolean;
   createdAt: number;
 }
 
@@ -27,6 +28,16 @@ export const DEFAULT_GAMES: GameItem[] = [
     description: '',
     openMode: 'tab',
     createdAt: 1765622400000,
+  },
+  {
+    id: 'tanks-in-maze',
+    title: 'Танки в лабиринте',
+    url: './#game/tanks-in-maze',
+    genre: 'Аркада',
+    description: '2D тактическая арена с рикошетами, бонусами, ботами и игрой до 4 участников.',
+    openMode: 'embed',
+    isBuiltIn: true,
+    createdAt: 1765929600000,
   },
 ];
 
@@ -105,6 +116,9 @@ export function filterGames(
 
 export function extractDomainLabel(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  if (trimmed.startsWith('./#game/') || trimmed.startsWith('#game/')) {
+    return 'Встроенная';
+  }
   if (trimmed.startsWith('./') || trimmed.startsWith('/')) {
     return 'Локальный файл';
   }
