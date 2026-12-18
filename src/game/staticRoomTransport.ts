@@ -1,6 +1,16 @@
 import Peer, { DataConnection } from 'peerjs';
+import { createEmptyDiagnostics, loadIceServers, NetworkDiagnostics } from '../config/network';
 import { MqttClusterId, MqttClusterPool } from '../services/mqttPool';
+import { extractWebRtcStats, RollingRtt } from '../utils/diagnostics';
 import { createArenaState, startNextRound, stepArena } from './engine';
+import {
+  canSendNonCriticalSnapshot,
+  clampTargetScore,
+  expireStaleInputs,
+  INPUT_TIMEOUT_MS,
+  sanitizeMapSize,
+  sanitizePlayerName,
+} from './netHelpers';
 import {
   ClientMessage,
   LatchedInput,
@@ -14,22 +24,18 @@ export interface RoomTransport {
   isOpen(): boolean;
   send(msg: ClientMessage): void;
   close(): void;
+  getDiagnostics?(): Promise<NetworkDiagnostics>;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-];
-
 const ROOM_PEER_PREFIX = 'chuits-tanks-';
-const HOST_READY_TIMEOUT_MS = 7000;
-const GUEST_JOIN_TIMEOUT_MS = 10000;
-const GUEST_JOIN_RETRY_MS = 900;
+const HOST_READY_TIMEOUT_MS = 20000;
+const GUEST_JOIN_TIMEOUT_MS = 22000;
+const GUEST_JOIN_RETRY_MS = 1000;
 const HEARTBEAT_INTERVAL_MS = 3000;
-const HOST_GUEST_TIMEOUT_MS = 15000;
-const GUEST_HOST_TIMEOUT_MS = 12000;
-const MQTT_SNAP_INTERVAL_MS = 80; // ~12.5 Hz (100% delivery on HiveMQ)
+const PING_INTERVAL_MS = 2000;
+const HOST_GUEST_TIMEOUT_MS = 18000;
+const GUEST_HOST_TIMEOUT_MS = 16000;
+const MQTT_SNAP_INTERVAL_MS = 80; // ~12.5 Hz (reliable delivery on HiveMQ/EMQX)
 const MQTT_INPUT_KEEPALIVE_MS = 220;
 const MAX_SEEN_MSG_IDS = 2500;
 
@@ -99,6 +105,7 @@ function buildSnapshot(
 ): NetArenaSnapshot {
   return {
     seq,
+    ts: Date.now(),
     phase: arena.phase,
     roundNumber: arena.roundNumber,
     targetScore: arena.targetScore,
@@ -124,6 +131,7 @@ function buildCompactSnapshot(
 ): NetArenaSnapshot {
   return {
     seq,
+    ts: Date.now(),
     phase: arena.phase,
     roundNumber: arena.roundNumber,
     targetScore: arena.targetScore,
@@ -173,6 +181,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private readonly onMessage: (msg: ServerMessage) => void;
   private readonly onClose: () => void;
   private readonly onConnectingChange: (connecting: boolean) => void;
+  private readonly onBackgroundWarning?: (hidden: boolean) => void;
 
   private closed = false;
   private role: 'idle' | 'host' | 'guest' = 'idle';
@@ -181,6 +190,10 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private bc: BroadcastChannel | null = null;
   private seenMsgIds = new Set<string>();
   private heartbeatTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private iceServers: RTCIceServer[] = [];
+  private rttTracker = new RollingRtt(20);
+  private reconnectCount = 0;
 
   // Host state
   private roomCode = '';
@@ -196,6 +209,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private clientsByGuestId = new Map<string, RemoteClient>();
   private pendingGuestClusters = new Map<string, Set<MqttClusterId>>();
   private inputs: Record<number, LatchedInput> = {};
+  private lastInputMs: Record<number, number> = {};
   private arena: ArenaState | null = null;
   private roundOverTimer = 0;
   private eventBuffer: SimEvent[] = [];
@@ -206,6 +220,10 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private forceMqttSync = false;
   private ignoreFireUntilMs = 0;
   private tickTimer: number | null = null;
+  private tickWorker: Worker | null = null;
+  private tickWorkerUrl: string | null = null;
+  private wakeLock: { release: () => Promise<void> } | null = null;
+  private hostVisHandler: (() => void) | null = null;
   private hostLastSentRound = -1;
   private snapshotSeq = 0;
   private lastScorchCount = -1;
@@ -231,10 +249,12 @@ export class StaticP2pRoomTransport implements RoomTransport {
     onMessage: (msg: ServerMessage) => void;
     onClose: () => void;
     onConnectingChange: (connecting: boolean) => void;
+    onBackgroundWarning?: (hidden: boolean) => void;
   }) {
     this.onMessage = opts.onMessage;
     this.onClose = opts.onClose;
     this.onConnectingChange = opts.onConnectingChange;
+    this.onBackgroundWarning = opts.onBackgroundWarning;
   }
 
   public isOpen(): boolean {
@@ -256,12 +276,134 @@ export class StaticP2pRoomTransport implements RoomTransport {
     return false;
   }
 
+  public async getDiagnostics(): Promise<NetworkDiagnostics> {
+    const diag = createEmptyDiagnostics();
+    const mqttDiag = this.pool?.getDiagnostics();
+    diag.reconnectCount = this.reconnectCount + (mqttDiag?.reconnectCount ?? 0);
+
+    if (this.role === 'host') {
+      const firstRemote = Array.from(this.clientsBySlot.values())[0];
+      if (!firstRemote) {
+        diag.transport = this.pool?.hasAnyConnected() ? 'MQTT' : this.peer ? 'PeerJS' : 'None';
+        diag.connectionType = 'N/A';
+        diag.rttMs = mqttDiag?.rttMs ?? null;
+        diag.avgRttMs = mqttDiag?.avgRttMs ?? null;
+        diag.note = 'Хост-сессия (ожидание подключения игроков)';
+        return diag;
+      }
+      if (firstRemote.link === 'bc') {
+        diag.transport = 'BroadcastChannel';
+        diag.connectionType = 'Local';
+        diag.rttMs = 0;
+        diag.avgRttMs = 0;
+        return diag;
+      }
+      if (firstRemote.link === 'peer' && firstRemote.peerConn) {
+        const dc = (firstRemote.peerConn as DataConnection & { dataChannel?: RTCDataChannel }).dataChannel;
+        const pc = (firstRemote.peerConn as DataConnection & { peerConnection?: RTCPeerConnection }).peerConnection;
+        const rtc = await extractWebRtcStats(pc);
+        diag.transport = 'PeerJS';
+        diag.connectionType = rtc.connectionType;
+        diag.iceState = rtc.iceState;
+        diag.rttMs = rtc.rttMs;
+        diag.avgRttMs = rtc.rttMs;
+        diag.packetLossPct = rtc.packetLossPct;
+        diag.bufferedAmountBytes = dc?.bufferedAmount ?? null;
+        return diag;
+      }
+      diag.transport = 'MQTT';
+      diag.connectionType = 'Relay';
+      diag.rttMs = mqttDiag?.rttMs ?? null;
+      diag.avgRttMs = mqttDiag?.avgRttMs ?? null;
+      return diag;
+    }
+
+    if (this.role === 'guest') {
+      if (this.guestLink === 'bc') {
+        diag.transport = 'BroadcastChannel';
+        diag.connectionType = 'Local';
+        diag.rttMs = this.rttTracker.getLast();
+        diag.avgRttMs = this.rttTracker.getAverage();
+        return diag;
+      }
+      if (this.guestLink === 'peer' && this.guestConn) {
+        const dc = (this.guestConn as DataConnection & { dataChannel?: RTCDataChannel }).dataChannel;
+        const pc = (this.guestConn as DataConnection & { peerConnection?: RTCPeerConnection }).peerConnection;
+        const rtc = await extractWebRtcStats(pc);
+        diag.transport = 'PeerJS';
+        diag.connectionType = rtc.connectionType;
+        diag.iceState = rtc.iceState;
+        diag.rttMs = this.rttTracker.getLast() ?? rtc.rttMs;
+        diag.avgRttMs = this.rttTracker.getAverage() ?? rtc.rttMs;
+        diag.packetLossPct = rtc.packetLossPct;
+        diag.bufferedAmountBytes = dc?.bufferedAmount ?? null;
+        return diag;
+      }
+      diag.transport = 'MQTT';
+      diag.connectionType = 'Relay';
+      diag.rttMs = this.rttTracker.getLast() ?? mqttDiag?.rttMs ?? null;
+      diag.avgRttMs = this.rttTracker.getAverage() ?? mqttDiag?.avgRttMs ?? null;
+      return diag;
+    }
+
+    return diag;
+  }
+
+  private stopHostTickLoop(): void {
+    if (this.tickTimer !== null) {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.tickWorker) {
+      try {
+        this.tickWorker.postMessage('stop');
+        this.tickWorker.terminate();
+      } catch {
+        // Ignore
+      }
+      this.tickWorker = null;
+    }
+    if (this.tickWorkerUrl) {
+      try {
+        URL.revokeObjectURL(this.tickWorkerUrl);
+      } catch {
+        // Ignore
+      }
+      this.tickWorkerUrl = null;
+    }
+  }
+
+  private acquireWakeLock(): void {
+    if (typeof navigator === 'undefined') return;
+    const wl = (navigator as Navigator & { wakeLock?: { request: (type: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+    if (!wl || this.wakeLock) return;
+    wl.request('screen')
+      .then((lock) => {
+        if (this.closed || this.role !== 'host') {
+          void lock.release().catch(() => {});
+          return;
+        }
+        this.wakeLock = lock;
+      })
+      .catch(() => {
+        // Wake Lock may be denied by browser policy; ignore gracefully
+      });
+  }
+
+  private releaseWakeLock(): void {
+    if (this.wakeLock) {
+      const lock = this.wakeLock;
+      this.wakeLock = null;
+      void lock.release().catch(() => {});
+    }
+  }
+
   public send(msg: ClientMessage): void {
     if (this.closed) return;
 
     if (msg.type === 'create_room') {
       this.resetSession(false);
-      this.startHost(msg.targetScore || 5, msg.mapSize || 'medium', msg.playerName);
+      void this.startHost(clampTargetScore(msg.targetScore), sanitizeMapSize(msg.mapSize), msg.playerName);
       return;
     }
 
@@ -300,13 +442,20 @@ export class StaticP2pRoomTransport implements RoomTransport {
   }
 
   private resetSession(emitClose: boolean): void {
-    if (this.tickTimer !== null) {
-      window.clearInterval(this.tickTimer);
-      this.tickTimer = null;
+    this.stopHostTickLoop();
+    this.releaseWakeLock();
+    if (this.hostVisHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.hostVisHandler);
+      this.hostVisHandler = null;
+      this.onBackgroundWarning?.(false);
     }
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
     }
     if (this.hostReadyTimer !== null) {
       window.clearTimeout(this.hostReadyTimer);
@@ -334,6 +483,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.clientsByGuestId.clear();
     this.pendingGuestClusters.clear();
     this.inputs = {};
+    this.lastInputMs = {};
     this.arena = null;
     this.eventBuffer = [];
     this.mqttEventBuffer = [];
@@ -451,6 +601,18 @@ export class StaticP2pRoomTransport implements RoomTransport {
     }
 
     if (client.link === 'peer' && client.peerConn?.open) {
+      const dc = (client.peerConn as DataConnection & { dataChannel?: RTCDataChannel }).dataChannel;
+      // Skip non-critical arena snapshots when WebRTC DataChannel send buffer is congested
+      if (
+        !reliableAllClusters &&
+        msg.type === 'arena_snapshot' &&
+        !msg.state.maze &&
+        (!msg.state.events || msg.state.events.length === 0) &&
+        dc &&
+        !canSendNonCriticalSnapshot(dc.bufferedAmount)
+      ) {
+        return;
+      }
       try {
         client.peerConn.send(JSON.stringify(env));
         return;
@@ -558,7 +720,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     if (this.closed || this.role !== 'host') return;
     try {
       const peer = new Peer(requestedPeerId, {
-        config: { iceServers: ICE_SERVERS },
+        config: { iceServers: this.iceServers.length > 0 ? this.iceServers : undefined },
         debug: 0,
       });
       this.peer = peer;
@@ -676,18 +838,18 @@ export class StaticP2pRoomTransport implements RoomTransport {
     }
   }
 
-  private startHost(
+  private async startHost(
     targetScore: number,
     mapSize: MapSizePreset,
     playerNameRaw?: string,
     attempt = 0
-  ): void {
+  ): Promise<void> {
     if (this.closed) return;
     this.role = 'host';
-    this.targetScore = targetScore;
-    this.mapSize = mapSize;
+    this.targetScore = clampTargetScore(targetScore);
+    this.mapSize = sanitizeMapSize(mapSize);
     this.slots = createInitialSlots();
-    this.slots[0].label = playerNameRaw?.trim() || 'Игрок 1';
+    this.slots[0].label = sanitizePlayerName(playerNameRaw, 'Игрок 1');
     this.onConnectingChange(true);
 
     const code = generateRoomCode();
@@ -757,7 +919,9 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.pool = pool;
     pool.subscribe(c2h);
 
-    // 2. PeerJS direct link (optional low-latency upgrade / port-443 fallback)
+    // 2. Load TURN/ICE configuration and open PeerJS direct link (optional low-latency upgrade)
+    this.iceServers = await loadIceServers();
+    if (this.closed || this.role !== 'host' || this.roomCode !== code) return;
     this.initHostPeer(`${ROOM_PEER_PREFIX}${code}`, attempt);
   }
 
@@ -810,6 +974,17 @@ export class StaticP2pRoomTransport implements RoomTransport {
         }
       }
     }, HEARTBEAT_INTERVAL_MS);
+
+    this.acquireWakeLock();
+    if (typeof document !== 'undefined') {
+      this.hostVisHandler = () => {
+        if (this.role !== 'host') return;
+        const hidden = document.visibilityState === 'hidden';
+        this.onBackgroundWarning?.(hidden && this.arena !== null);
+        if (!hidden) this.acquireWakeLock();
+      };
+      document.addEventListener('visibilitychange', this.hostVisHandler);
+    }
 
     this.onConnectingChange(false);
     this.onMessage({
@@ -918,6 +1093,12 @@ export class StaticP2pRoomTransport implements RoomTransport {
     client.lastSeenMs = Date.now();
     if (clusterId) client.clusters.add(clusterId);
 
+    if (msg.type === 'ping') {
+      const clientTs = typeof msg.clientTs === 'number' && Number.isFinite(msg.clientTs) ? msg.clientTs : Date.now();
+      this.sendToRemoteClient(client, { type: 'pong', clientTs, serverTs: Date.now() }, false);
+      return;
+    }
+
     if (msg.type === 'leave_room') {
       this.removeRemoteClient(guestId);
       return;
@@ -932,6 +1113,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.clientsByGuestId.delete(guestId);
     this.clientsBySlot.delete(client.slotId);
     delete this.inputs[client.slotId];
+    delete this.lastInputMs[client.slotId];
 
     if (!this.arena) {
       this.slots[client.slotId] = {
@@ -1027,10 +1209,10 @@ export class StaticP2pRoomTransport implements RoomTransport {
       this.arena = null;
       this.eventBuffer = [];
       this.mqttEventBuffer = [];
-      if (this.tickTimer !== null) {
-        window.clearInterval(this.tickTimer);
-        this.tickTimer = null;
-      }
+      this.inputs = {};
+      this.lastInputMs = {};
+      this.onBackgroundWarning?.(false);
+      this.stopHostTickLoop();
       this.broadcastRoomUpdate();
       return;
     }
@@ -1048,7 +1230,9 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
     if (msg.type === 'input') {
       const prev = this.inputs[slotId];
-      const allowFire = Date.now() >= this.ignoreFireUntilMs;
+      const now = Date.now();
+      const allowFire = now >= this.ignoreFireUntilMs;
+      this.lastInputMs[slotId] = now;
       this.inputs[slotId] = {
         forward: Boolean(msg.forward),
         backward: Boolean(msg.backward),
@@ -1061,14 +1245,17 @@ export class StaticP2pRoomTransport implements RoomTransport {
   }
 
   private ensureHostTickLoop(): void {
-    if (this.tickTimer !== null) return;
-    this.tickTimer = window.setInterval(() => {
+    if (this.tickTimer !== null || this.tickWorker !== null) return;
+
+    const runTick = () => {
       if (!this.arena || this.role !== 'host') return;
       const now = Date.now();
       const elapsedMs = Math.max(1, now - this.lastTickMs);
       const dt = Math.min(0.05, elapsedMs / 1000);
       this.lastTickMs = now;
       this.broadcastAccumMs += elapsedMs;
+
+      expireStaleInputs(this.inputs, this.lastInputMs, now, INPUT_TIMEOUT_MS);
 
       if (this.arena.phase === 'playing') {
         stepArena(this.arena, this.inputs, dt);
@@ -1195,7 +1382,36 @@ export class StaticP2pRoomTransport implements RoomTransport {
           this.mqttEventBuffer = [];
         }
       }
-    }, 16);
+    };
+
+    // Use a dedicated Blob Web Worker timer so background browser tabs don't throttle physics to 1 Hz
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+      try {
+        const src = `
+          let id = null;
+          self.onmessage = function(e) {
+            if (e.data === 'start') {
+              if (id !== null) clearInterval(id);
+              id = setInterval(function() { self.postMessage(1); }, 16);
+            } else if (e.data === 'stop') {
+              if (id !== null) { clearInterval(id); id = null; }
+            }
+          };
+        `;
+        const blob = new Blob([src], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        const worker = new Worker(url);
+        worker.onmessage = runTick;
+        worker.postMessage('start');
+        this.tickWorker = worker;
+        this.tickWorkerUrl = url;
+        return;
+      } catch {
+        // Fall through to window.setInterval fallback
+      }
+    }
+
+    this.tickTimer = window.setInterval(runTick, 16);
   }
 
   private tryConnectGuestPeer(targetPeerJsId: string): void {
@@ -1310,6 +1526,14 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
     const msg = env.payload as ServerMessage;
 
+    if (msg.type === 'pong') {
+      if (typeof msg.clientTs === 'number' && Number.isFinite(msg.clientTs)) {
+        this.rttTracker.add(Date.now() - msg.clientTs);
+      }
+      this.onMessage(msg);
+      return;
+    }
+
     if (msg.type === 'room_joined') {
       if (!this.guestJoined) {
         this.guestJoined = true;
@@ -1349,6 +1573,14 @@ export class StaticP2pRoomTransport implements RoomTransport {
               }
             }
           }, HEARTBEAT_INTERVAL_MS);
+        }
+        if (this.pingTimer === null) {
+          this.sendToHost({ type: 'ping', clientTs: Date.now() });
+          this.pingTimer = window.setInterval(() => {
+            if (!this.closed && this.role === 'guest' && this.guestJoined) {
+              this.sendToHost({ type: 'ping', clientTs: Date.now() });
+            }
+          }, PING_INTERVAL_MS);
         }
         this.onConnectingChange(false);
         this.onMessage(msg);
@@ -1472,22 +1704,26 @@ export class StaticP2pRoomTransport implements RoomTransport {
     pool.subscribe(h2c);
 
     // 3. Cross-device PeerJS direct link (races alongside MQTT, upgrades in background)
-    try {
-      const peer = new Peer({
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
-      });
-      this.peer = peer;
-      peer.on('open', () => {
-        if (this.closed || this.peer !== peer) return;
-        this.tryConnectGuestPeer(this.targetHostPeerJsId || `${ROOM_PEER_PREFIX}${code}`);
-      });
-      peer.on('error', () => {
-        // Unified joinTimer reports failure only if BC and MQTT also fail
-      });
-    } catch {
-      // PeerJS unavailable — BC/MQTT handle joining
-    }
+    void loadIceServers().then((servers) => {
+      if (this.closed || this.role !== 'guest' || this.guestLink === 'bc') return;
+      this.iceServers = servers;
+      try {
+        const peer = new Peer({
+          config: { iceServers: servers.length > 0 ? servers : undefined },
+          debug: 0,
+        });
+        this.peer = peer;
+        peer.on('open', () => {
+          if (this.closed || this.peer !== peer) return;
+          this.tryConnectGuestPeer(this.targetHostPeerJsId || `${ROOM_PEER_PREFIX}${code}`);
+        });
+        peer.on('error', () => {
+          // Unified joinTimer reports failure only if BC and MQTT also fail
+        });
+      } catch {
+        // PeerJS unavailable — BC/MQTT handle joining
+      }
+    });
 
     sendJoinAttempt();
     this.joinRetryTimer = window.setInterval(() => sendJoinAttempt(), GUEST_JOIN_RETRY_MS);

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './GameHud';
+import { NetworkDiagnosticsPanel } from './NetworkDiagnosticsPanel';
 import { StatusModals } from './StatusModals';
 import { TitleScreen } from './TitleScreen';
+import { createEmptyDiagnostics, NetworkDiagnostics, resolveGameWsUrl } from '../config/network';
 import { soundEngine } from '../game/audio';
 import { InputTracker } from '../game/controls';
 import {
@@ -22,6 +24,7 @@ import {
 } from '../game/physics';
 import { ArenaRenderer } from '../game/renderer';
 import { RoomTransport, StaticP2pRoomTransport } from '../game/staticRoomTransport';
+import { RollingRtt, SequenceGapTracker } from '../utils/diagnostics';
 import {
   ArenaState,
   GamePhase,
@@ -106,10 +109,8 @@ function getInitialPlayerName(): string {
   return DEFAULT_PLAYER_NAME;
 }
 
-function isStaticOnlyHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.location.hostname.endsWith('.github.io');
-}
+const WS_RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 12000];
+const WS_PING_INTERVAL_MS = 2000;
 
 export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -142,6 +143,8 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const [localSlotId, setLocalSlotId] = useState<number | null>(null);
   const [netError, setNetError] = useState<string | null>(null);
   const [netConnecting, setNetConnecting] = useState<boolean>(false);
+  const [hostBgWarning, setHostBgWarning] = useState<boolean>(false);
+  const [diagnostics, setDiagnostics] = useState<NetworkDiagnostics>(createEmptyDiagnostics);
 
   const initialAutostart = useRef<boolean>(hasAutostartParam()).current;
 
@@ -167,8 +170,20 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const netHudKeyRef = useRef<string>('');
   const lastSentInputKeyRef = useRef<string>('');
   const lastSnapshotSeqRef = useRef<number>(-1);
+  const lastSnapshotTsRef = useRef<number>(0);
   const clientMazeRoundRef = useRef<number>(-1);
   const lastSyncRequestMsRef = useRef<number>(0);
+
+  // Diagnostics & WS reconnection state
+  const sessionIdRef = useRef<string | null>(null);
+  const activeWsUrlRef = useRef<string | null>(null);
+  const wsManualCloseRef = useRef<boolean>(false);
+  const wsReconnectAttemptRef = useRef<number>(0);
+  const wsReconnectTotalRef = useRef<number>(0);
+  const wsReconnectTimerRef = useRef<number | null>(null);
+  const wsPingTimerRef = useRef<number | null>(null);
+  const rttTrackerRef = useRef<RollingRtt>(new RollingRtt(20));
+  const seqTrackerRef = useRef<SequenceGapTracker>(new SequenceGapTracker());
 
   const rendererRef = useRef<ArenaRenderer>(new ArenaRenderer());
   const inputTrackerRef = useRef<InputTracker>(new InputTracker());
@@ -206,6 +221,15 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
 
     return () => {
       unmountedRef.current = true;
+      wsManualCloseRef.current = true;
+      if (wsReconnectTimerRef.current !== null) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
+      if (wsPingTimerRef.current !== null) {
+        window.clearInterval(wsPingTimerRef.current);
+        wsPingTimerRef.current = null;
+      }
       transportRef.current?.close();
       transportRef.current = null;
       connectingPromiseRef.current = null;
@@ -214,30 +238,62 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
     };
   }, []);
 
+  // Poll real network diagnostics once per second while in an online room or match
+  useEffect(() => {
+    if (!room) {
+      setDiagnostics(createEmptyDiagnostics());
+      return;
+    }
+    let active = true;
+    const update = async () => {
+      if (!active || unmountedRef.current) return;
+      const t = transportRef.current;
+      if (t?.getDiagnostics) {
+        const d = await t.getDiagnostics();
+        if (!active || unmountedRef.current) return;
+        d.skippedFrames = seqTrackerRef.current.getSkipped();
+        if (d.packetLossPct === null) {
+          d.packetLossPct = seqTrackerRef.current.getLossPct();
+        }
+        setDiagnostics(d);
+      }
+    };
+    void update();
+    const id = window.setInterval(() => {
+      void update();
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [room]);
+
   const applyNetSnapshot = useCallback(
     (snap: NetArenaSnapshot) => {
       const prevArena = arenaRef.current;
       const wasTitle = appPhaseRef.current === 'title';
-
-      // Ignore stale / out-of-order snapshots within the same round
-      if (
-        snap.seq !== undefined &&
-        !wasTitle &&
-        snap.roundNumber === prevArena.roundNumber &&
-        snap.seq <= lastSnapshotSeqRef.current
-      ) {
-        return;
-      }
 
       const roundChanged =
         wasTitle ||
         prevArena.roundNumber !== snap.roundNumber ||
         (prevArena.phase !== 'playing' && snap.phase === 'playing');
 
+      // Ignore stale / out-of-order snapshots within the same round by both seq & ts
+      if (snap.seq !== undefined && !roundChanged) {
+        const res = seqTrackerRef.current.record(snap.seq, snap.ts, lastSnapshotTsRef.current || undefined);
+        if (!res.accept) return;
+      } else if (snap.seq !== undefined && roundChanged) {
+        seqTrackerRef.current.reset();
+        seqTrackerRef.current.record(snap.seq, snap.ts);
+      }
+
       if (snap.seq !== undefined) {
         lastSnapshotSeqRef.current = roundChanged
           ? snap.seq
           : Math.max(lastSnapshotSeqRef.current, snap.seq);
+      }
+      if (typeof snap.ts === 'number' && Number.isFinite(snap.ts)) {
+        lastSnapshotTsRef.current = roundChanged ? snap.ts : Math.max(lastSnapshotTsRef.current, snap.ts);
       }
 
       if (snap.maze) {
@@ -350,9 +406,21 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
         return;
       }
 
+      if (msg.type === 'pong') {
+        if (typeof msg.clientTs === 'number' && Number.isFinite(msg.clientTs)) {
+          rttTrackerRef.current.add(Date.now() - msg.clientTs);
+        }
+        return;
+      }
+
       if (msg.type === 'room_joined') {
         lastSnapshotSeqRef.current = -1;
+        lastSnapshotTsRef.current = 0;
         clientMazeRoundRef.current = -1;
+        seqTrackerRef.current.reset();
+        if (msg.sessionId) {
+          sessionIdRef.current = msg.sessionId;
+        }
         setNetError(null);
         setRoom(msg.room);
         setLocalSlotId(msg.playerSlotId);
@@ -385,11 +453,17 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const handleTransportDisconnect = useCallback(() => {
     if (unmountedRef.current) return;
     setNetConnecting(false);
+    setHostBgWarning(false);
+    inputTrackerRef.current.clearAll();
     const hadSession = isOnlineActiveRef.current || roomRef.current !== null;
     isOnlineActiveRef.current = false;
     lastSnapshotSeqRef.current = -1;
+    lastSnapshotTsRef.current = 0;
     clientMazeRoundRef.current = -1;
+    sessionIdRef.current = null;
     netTargetsRef.current.clear();
+    seqTrackerRef.current.reset();
+    rttTrackerRef.current.reset();
     setRoom(null);
     setLocalSlotId(null);
     localSlotIdRef.current = null;
@@ -404,16 +478,197 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   }, [syncHudFromArena]);
 
   const createStaticTransport = useCallback((): RoomTransport => {
+    activeWsUrlRef.current = null;
     const t = new StaticP2pRoomTransport({
       onMessage: handleServerMessage,
       onClose: handleTransportDisconnect,
       onConnectingChange: (connecting) => {
         if (!unmountedRef.current) setNetConnecting(connecting);
       },
+      onBackgroundWarning: (hidden) => {
+        if (!unmountedRef.current) setHostBgWarning(hidden);
+      },
     });
     transportRef.current = t;
     return t;
   }, [handleServerMessage, handleTransportDisconnect]);
+
+  const openWsConnection = useCallback(
+    (wsUrl: string, isReconnect: boolean): Promise<RoomTransport | null> => {
+      return new Promise<RoomTransport | null>((resolve) => {
+        let settled = false;
+        let opened = false;
+
+        const finishFail = () => {
+          if (settled) return;
+          settled = true;
+          resolve(null);
+        };
+
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(wsUrl);
+        } catch {
+          finishFail();
+          return;
+        }
+
+        const connectTimer = window.setTimeout(() => {
+          if (!opened) {
+            try {
+              ws.close();
+            } catch {
+              // Ignore
+            }
+            finishFail();
+          }
+        }, 4000);
+
+        ws.onopen = () => {
+          window.clearTimeout(connectTimer);
+          if (unmountedRef.current) {
+            ws.close();
+            finishFail();
+            return;
+          }
+          opened = true;
+          settled = true;
+          activeWsUrlRef.current = wsUrl;
+          wsManualCloseRef.current = false;
+          if (isReconnect) {
+            wsReconnectTotalRef.current += 1;
+          }
+          wsReconnectAttemptRef.current = 0;
+
+          if (wsPingTimerRef.current !== null) {
+            window.clearInterval(wsPingTimerRef.current);
+          }
+          const sendPing = () => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'ping', clientTs: Date.now() }));
+              } catch {
+                // Ignore
+              }
+            }
+          };
+          sendPing();
+          wsPingTimerRef.current = window.setInterval(sendPing, WS_PING_INTERVAL_MS);
+
+          const wrapper: RoomTransport = {
+            isOpen: () => ws.readyState === WebSocket.OPEN,
+            send: (payload) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(payload));
+              }
+            },
+            close: () => {
+              wsManualCloseRef.current = true;
+              if (wsPingTimerRef.current !== null) {
+                window.clearInterval(wsPingTimerRef.current);
+                wsPingTimerRef.current = null;
+              }
+              if (wsReconnectTimerRef.current !== null) {
+                window.clearTimeout(wsReconnectTimerRef.current);
+                wsReconnectTimerRef.current = null;
+              }
+              ws.onclose = null;
+              ws.onerror = null;
+              ws.onmessage = null;
+              if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+                ws.close();
+              }
+            },
+            getDiagnostics: async () => {
+              const d = createEmptyDiagnostics();
+              d.transport = 'WebSocket';
+              d.connectionType = 'Relay';
+              d.rttMs = rttTrackerRef.current.getLast();
+              d.avgRttMs = rttTrackerRef.current.getAverage();
+              d.bufferedAmountBytes = ws.bufferedAmount;
+              d.reconnectCount = wsReconnectTotalRef.current;
+              d.skippedFrames = seqTrackerRef.current.getSkipped();
+              d.packetLossPct = seqTrackerRef.current.getLossPct();
+              return d;
+            },
+          };
+
+          transportRef.current = wrapper;
+
+          if (isReconnect && roomRef.current && sessionIdRef.current) {
+            wrapper.send({
+              type: 'rejoin_room',
+              code: roomRef.current.code,
+              sessionId: sessionIdRef.current,
+              playerName,
+            });
+          }
+
+          resolve(wrapper);
+        };
+
+        ws.onerror = () => {
+          window.clearTimeout(connectTimer);
+          if (!opened) finishFail();
+        };
+
+        ws.onclose = () => {
+          window.clearTimeout(connectTimer);
+          if (wsPingTimerRef.current !== null) {
+            window.clearInterval(wsPingTimerRef.current);
+            wsPingTimerRef.current = null;
+          }
+          if (!opened) {
+            finishFail();
+            return;
+          }
+          transportRef.current = null;
+          inputTrackerRef.current.clearAll();
+
+          // Attempt bounded exponential-backoff reconnect when we have an active sessionId
+          if (
+            !unmountedRef.current &&
+            !wsManualCloseRef.current &&
+            roomRef.current &&
+            sessionIdRef.current &&
+            wsReconnectAttemptRef.current < WS_RECONNECT_BACKOFF_MS.length
+          ) {
+            const delay = WS_RECONNECT_BACKOFF_MS[wsReconnectAttemptRef.current];
+            wsReconnectAttemptRef.current += 1;
+            setNetConnecting(true);
+            setNetError('Переподключение к серверу...');
+            wsReconnectTimerRef.current = window.setTimeout(() => {
+              wsReconnectTimerRef.current = null;
+              if (unmountedRef.current || wsManualCloseRef.current) return;
+              void openWsConnection(wsUrl, true).then((next) => {
+                if (unmountedRef.current) return;
+                if (next) {
+                  setNetConnecting(false);
+                  setNetError(null);
+                } else {
+                  setNetConnecting(false);
+                  handleTransportDisconnect();
+                }
+              });
+            }, delay);
+            return;
+          }
+
+          handleTransportDisconnect();
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data as string) as ServerMessage;
+            handleServerMessage(msg);
+          } catch {
+            // Ignore malformed JSON
+          }
+        };
+      });
+    },
+    [handleServerMessage, handleTransportDisconnect, playerName]
+  );
 
   const ensureTransport = useCallback((): Promise<RoomTransport> => {
     if (transportRef.current && transportRef.current.isOpen()) {
@@ -425,105 +680,23 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
 
     setNetError(null);
 
-    if (isStaticOnlyHost()) {
+    // Explicit VITE_WS_URL or local dev server only — never blindly probe /ws on GitHub Pages or custom domains
+    const wsUrl = resolveGameWsUrl();
+    if (!wsUrl) {
       return Promise.resolve(createStaticTransport());
     }
 
     setNetConnecting(true);
-
-    const promise = new Promise<RoomTransport>((resolve) => {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      let settled = false;
-      let opened = false;
-
-      const fallbackToStatic = () => {
-        if (settled || unmountedRef.current) return;
-        settled = true;
-        connectingPromiseRef.current = null;
-        setNetConnecting(false);
-        resolve(createStaticTransport());
-      };
-
-      const connectTimer = window.setTimeout(() => {
-        if (!opened) {
-          try {
-            ws.close();
-          } catch {
-            // Ignore
-          }
-          fallbackToStatic();
-        }
-      }, 3500);
-
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      } catch {
-        window.clearTimeout(connectTimer);
-        fallbackToStatic();
-        return;
-      }
-
-      ws.onopen = () => {
-        window.clearTimeout(connectTimer);
-        if (unmountedRef.current) {
-          ws.close();
-          return;
-        }
-        opened = true;
-        settled = true;
-        connectingPromiseRef.current = null;
-        setNetConnecting(false);
-        const wrapper: RoomTransport = {
-          isOpen: () => ws.readyState === WebSocket.OPEN,
-          send: (payload) => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify(payload));
-            }
-          },
-          close: () => {
-            ws.onclose = null;
-            ws.onerror = null;
-            ws.onmessage = null;
-            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-              ws.close();
-            }
-          },
-        };
-        transportRef.current = wrapper;
-        resolve(wrapper);
-      };
-
-      ws.onerror = () => {
-        window.clearTimeout(connectTimer);
-        if (!opened) {
-          fallbackToStatic();
-        }
-      };
-
-      ws.onclose = () => {
-        window.clearTimeout(connectTimer);
-        if (!opened) {
-          fallbackToStatic();
-          return;
-        }
-        transportRef.current = null;
-        handleTransportDisconnect();
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data as string) as ServerMessage;
-          handleServerMessage(msg);
-        } catch {
-          // Ignore malformed JSON
-        }
-      };
+    const promise = openWsConnection(wsUrl, false).then((wsTransport) => {
+      connectingPromiseRef.current = null;
+      if (!unmountedRef.current) setNetConnecting(false);
+      if (wsTransport) return wsTransport;
+      return createStaticTransport();
     });
 
     connectingPromiseRef.current = promise;
     return promise;
-  }, [createStaticTransport, handleServerMessage, handleTransportDisconnect]);
+  }, [createStaticTransport, openWsConnection]);
 
   const sendNet = useCallback(
     async (payload: ClientMessage) => {
@@ -998,6 +1171,17 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
           onRestartRound={handleRestartRound}
           onReturnTitle={handleReturnTitle}
         />
+      )}
+
+      {room && (
+        <div className="fixed bottom-3 right-3 z-[60] w-[280px] sm:w-[320px] flex flex-col gap-1.5 pointer-events-auto">
+          {hostBgWarning && (
+            <div className="rounded-lg border border-amber-500/40 bg-zinc-950/95 px-2.5 py-1.5 text-[11px] text-amber-200">
+              Вкладка хоста в фоне — возможны задержки у игроков
+            </div>
+          )}
+          <NetworkDiagnosticsPanel diagnostics={diagnostics} compact />
+        </div>
       )}
 
       <StatusModals

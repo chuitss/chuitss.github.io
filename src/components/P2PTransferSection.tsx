@@ -15,6 +15,13 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { NetworkDiagnosticsPanel } from './NetworkDiagnosticsPanel';
+import {
+  createEmptyDiagnostics,
+  hashLanKey,
+  loadRtcConfiguration,
+  NetworkDiagnostics,
+} from '../config/network';
 import { MqttClusterId } from '../services/mqttPool';
 import {
   BrokerStatus,
@@ -22,26 +29,38 @@ import {
   P2PSignalingClient,
 } from '../services/p2pSignaling';
 import { DirectChannelMessage, PeerDirectClient } from '../services/peerDirect';
+import { extractWebRtcStats } from '../utils/diagnostics';
+import {
+  buildOutgoingPlan,
+  buildTransferStartMessage,
+  computeRemainingChunkIndices,
+  FileTransportKind,
+} from '../utils/fileTransferEngine';
 import {
   arrayBufferToBase64,
   base64ToArrayBuffer,
   buildConnectUrl,
   CHUNK_SIZE_BYTES,
-  ControlFrame,
+  decodeBinaryChunkFrame,
   detectDevicePlatform,
+  encodeBinaryChunkFrame,
   FileDescriptor,
+  FileProtocolMessage,
   formatBytes,
   formatSpeed,
   generateShortCode,
-  IncomingFileAssembler,
-  IndexedChunkReceiver,
   PeerDevice,
+  readFileChunk,
   ReceivedFileResult,
   RELAY_CHUNK_SIZE_BYTES,
+  ResumeFileState,
   sanitizeShortCode,
-  sliceBufferIntoChunks,
   TransferStatus,
+  UnifiedFileReceiver,
+  validateTransferMetadata,
+  waitForBufferedAmountLow,
 } from '../utils/p2pProtocol';
+import { Sha256Hasher } from '../utils/sha256';
 
 type ActiveTransport = 'direct' | 'rtc' | 'bc' | 'relay';
 
@@ -69,32 +88,29 @@ interface TransferRecord {
   receivedFiles?: ReceivedFileResult[];
 }
 
-interface RelaySenderState {
-  ackedDone: boolean;
-  receivedCount: number;
-  missing: number[];
+interface UnifiedSenderAckState {
+  ackedByFile: Map<number, Set<number>>;
+  fileComplete: Set<number>;
+  resumeStates: ResumeFileState[] | null;
+  transferAckReceived: boolean;
+  transferAckOk: boolean;
+  transferAckError?: string;
+  verifiedBytes: number;
   ackSeq: number;
   clusterId?: MqttClusterId;
   waiters: Array<() => void>;
 }
 
-interface RelayReceiverEntry {
-  receiver: IndexedChunkReceiver;
+interface UnifiedReceiverEntry {
+  receiver: UnifiedFileReceiver;
   newSinceAck: number;
   startTs: number;
-  highestSeq: number;
   ackTimer: number | null;
   fromId: string;
   lastClusterId?: MqttClusterId;
+  transport: ActiveTransport;
+  finalized: boolean;
 }
-
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-};
 
 function getInitialDeviceId(): string {
   const key = 'chuits_p2p_tab_id';
@@ -139,52 +155,33 @@ async function fetchPublicIp(url: string, field: 'ip' | 'ipAddress', timeoutMs: 
 }
 
 async function detectLanChannel(): Promise<string> {
-  const cached = sessionStorage.getItem('chuits_lan_channel');
+  const cached = sessionStorage.getItem('chuits_lan_channel_v2');
   if (cached) return cached;
   const ip =
     (await fetchPublicIp('https://api.ipify.org?format=json', 'ip', 1200)) ||
     (await fetchPublicIp('https://api.db-ip.com/v2/free/self', 'ipAddress', 1500));
   if (ip) {
-    const safe = ip.replace(/[^a-z0-9]/gi, '').slice(0, 24);
-    if (safe) {
-      const channel = `lan-${safe}`;
-      sessionStorage.setItem('chuits_lan_channel', channel);
-      return channel;
-    }
+    // Hash the public IP so the raw IP is never exposed in a public MQTT topic name
+    const channel = await hashLanKey(ip);
+    sessionStorage.setItem('chuits_lan_channel_v2', channel);
+    return channel;
   }
   return DEFAULT_LAN_CHANNEL;
 }
 
-async function packFilesIntoChunks(files: File[], chunkSize: number): Promise<ArrayBuffer[]> {
-  const total = files.reduce((sum, f) => sum + f.size, 0);
-  if (total === 0) return [];
-  const merged = new Uint8Array(new ArrayBuffer(total));
-  let offset = 0;
-  for (const file of files) {
-    const view = new Uint8Array(await file.arrayBuffer());
-    merged.set(view, offset);
-    offset += view.byteLength;
-  }
-  const chunks: ArrayBuffer[] = [];
-  for (let i = 0; i < total; i += chunkSize) {
-    chunks.push(merged.slice(i, Math.min(i + chunkSize, total)).buffer);
-  }
-  return chunks;
-}
-
-function notifyRelayWaiters(state: RelaySenderState): void {
+function notifySenderWaiters(state: UnifiedSenderAckState): void {
   const waiters = state.waiters.splice(0, state.waiters.length);
   for (const fn of waiters) fn();
 }
 
-function waitForRelayAck(
-  state: RelaySenderState,
+function waitForSenderAck(
+  state: UnifiedSenderAckState,
   prevAckSeq: number,
   timeoutMs: number,
   isAborted: () => boolean
 ): Promise<boolean> {
-  if (state.ackedDone || state.ackSeq > prevAckSeq || isAborted()) {
-    return Promise.resolve(state.ackedDone || state.ackSeq > prevAckSeq);
+  if (state.transferAckReceived || state.ackSeq > prevAckSeq || isAborted()) {
+    return Promise.resolve(state.transferAckReceived || state.ackSeq > prevAckSeq);
   }
   return new Promise<boolean>((resolve) => {
     let settled = false;
@@ -194,12 +191,73 @@ function waitForRelayAck(
       window.clearTimeout(timer);
       const idx = state.waiters.indexOf(onWake);
       if (idx !== -1) state.waiters.splice(idx, 1);
-      resolve(state.ackedDone || state.ackSeq > prevAckSeq);
+      resolve(state.transferAckReceived || state.ackSeq > prevAckSeq);
     };
     const onWake = () => finish();
     const timer = window.setTimeout(finish, timeoutMs);
     state.waiters.push(onWake);
   });
+}
+
+function getOrCreateSenderAckState(
+  map: Map<string, UnifiedSenderAckState>,
+  transferId: string
+): UnifiedSenderAckState {
+  let state = map.get(transferId);
+  if (!state) {
+    state = {
+      ackedByFile: new Map(),
+      fileComplete: new Set(),
+      resumeStates: null,
+      transferAckReceived: false,
+      transferAckOk: false,
+      verifiedBytes: 0,
+      ackSeq: 0,
+      waiters: [],
+    };
+    map.set(transferId, state);
+  }
+  return state;
+}
+
+function countAckedChunks(state: UnifiedSenderAckState): number {
+  let total = 0;
+  state.ackedByFile.forEach((set) => {
+    total += set.size;
+  });
+  return total;
+}
+
+function markFileAckProgress(
+  state: UnifiedSenderAckState,
+  fileIndex: number,
+  totalChunks: number,
+  receivedCount: number,
+  missing: number[],
+  complete: boolean
+): void {
+  let set = state.ackedByFile.get(fileIndex);
+  if (!set) {
+    set = new Set<number>();
+    state.ackedByFile.set(fileIndex, set);
+  }
+  if (complete) {
+    for (let i = 0; i < totalChunks; i++) set.add(i);
+    state.fileComplete.add(fileIndex);
+    return;
+  }
+  if (missing.length === 0 && receivedCount >= totalChunks) {
+    for (let i = 0; i < totalChunks; i++) set.add(i);
+    return;
+  }
+  const missingSet = new Set(missing);
+  const highestMissing = missing.length > 0 ? Math.max(...missing) : totalChunks;
+  // Every chunk index below highestMissing not in missingSet is confirmed present on receiver
+  for (let i = 0; i < Math.min(totalChunks, Math.max(receivedCount, highestMissing)); i++) {
+    if (!missingSet.has(i) && set.size < receivedCount) {
+      set.add(i);
+    }
+  }
 }
 
 function getInitialConnectTarget(): string {
@@ -237,6 +295,7 @@ export const P2PTransferSection: React.FC = () => {
   const [incomingRequest, setIncomingRequest] =
     useState<PendingIncomingRequest | null>(null);
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
+  const [diagnostics, setDiagnostics] = useState<NetworkDiagnostics>(createEmptyDiagnostics);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const signalingRef = useRef<P2PSignalingClient | null>(null);
@@ -282,18 +341,35 @@ export const P2PTransferSection: React.FC = () => {
   const pendingSendFilesRef = useRef<Map<string, File[]>>(new Map());
   const transferPeerSourceRef = useRef<Map<string, 'local-tab' | 'network'>>(new Map());
   const transferTargetRef = useRef<Map<string, { id: string; shortCode?: string }>>(new Map());
-  const assemblersRef = useRef<Map<string, IncomingFileAssembler>>(new Map());
   const iceBufferRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const seenTransferIdsRef = useRef<Set<string>>(new Set());
   const activeTransportRef = useRef<Map<string, ActiveTransport>>(new Map());
   const cancelledTransfersRef = useRef<Set<string>>(new Set());
   const completedTransfersRef = useRef<Set<string>>(new Set());
-  const completedRelayIdsRef = useRef<Set<string>>(new Set());
   const requestRetryTimersRef = useRef<Map<string, number[]>>(new Map());
   const acceptRetryTimersRef = useRef<Map<string, number[]>>(new Map());
   const directAcceptFallbackRef = useRef<Map<string, number>>(new Map());
-  const relaySenderStateRef = useRef<Map<string, RelaySenderState>>(new Map());
-  const relayReceiversRef = useRef<Map<string, RelayReceiverEntry>>(new Map());
+  const senderAckStateRef = useRef<Map<string, UnifiedSenderAckState>>(new Map());
+  const receiverStateRef = useRef<Map<string, UnifiedReceiverEntry>>(new Map());
+  const diagTransferRef = useRef<{
+    transferId: string | null;
+    transport: ActiveTransport | null;
+    sendSpeedBps: number | null;
+    recvSpeedBps: number | null;
+    chunksSent: number | null;
+    chunksAcked: number | null;
+    chunksTotal: number | null;
+    status: string | null;
+  }>({
+    transferId: null,
+    transport: null,
+    sendSpeedBps: null,
+    recvSpeedBps: null,
+    chunksSent: null,
+    chunksAcked: null,
+    chunksTotal: null,
+    status: null,
+  });
 
   const clearPendingPairing = useCallback(() => {
     const curr = pendingPairingRef.current;
@@ -327,11 +403,11 @@ export const P2PTransferSection: React.FC = () => {
     }
   }, []);
 
-  const clearRelayReceiver = useCallback((transferId: string) => {
-    const entry = relayReceiversRef.current.get(transferId);
+  const clearUnifiedReceiver = useCallback((transferId: string) => {
+    const entry = receiverStateRef.current.get(transferId);
     if (entry) {
       if (entry.ackTimer !== null) window.clearTimeout(entry.ackTimer);
-      relayReceiversRef.current.delete(transferId);
+      receiverStateRef.current.delete(transferId);
     }
   }, []);
 
@@ -372,7 +448,7 @@ export const P2PTransferSection: React.FC = () => {
     [updateTransfer]
   );
 
-  const cleanupPeerConnection = useCallback((transferId: string, keepAssemblers = false) => {
+  const cleanupPeerConnection = useCallback((transferId: string) => {
     const dc = dcMapRef.current.get(transferId);
     if (dc) {
       dc.onopen = null;
@@ -400,9 +476,6 @@ export const P2PTransferSection: React.FC = () => {
       pcMapRef.current.delete(transferId);
     }
     iceBufferRef.current.delete(transferId);
-    if (!keepAssemblers) {
-      assemblersRef.current.delete(transferId);
-    }
   }, []);
 
   const detectRouteLabel = useCallback(async (pc: RTCPeerConnection): Promise<string> => {
@@ -451,89 +524,566 @@ export const P2PTransferSection: React.FC = () => {
     []
   );
 
-  const sendRelayAck = useCallback(
+  const sendProto = useCallback(
     (
+      transport: ActiveTransport,
       transferId: string,
       toId: string,
-      receivedCount: number,
-      missing: number[],
-      done: boolean,
-      clusterId?: MqttClusterId
-    ) => {
-      const targetCode = peerShortCodeMapRef.current.get(toId);
-      signalingRef.current?.sendRelay(targetCode, undefined, {
-        type: 'ws-ack',
-        transferId,
-        fromId: deviceId,
-        toId,
-        receivedCount,
-        missing,
-        done,
-        clusterId,
-      });
+      proto: FileProtocolMessage,
+      options?: { reliableAllClusters?: boolean; preferredCluster?: MqttClusterId }
+    ): boolean => {
+      if (transport === 'rtc') {
+        const dc = dcMapRef.current.get(transferId);
+        if (dc && dc.readyState === 'open') {
+          try {
+            dc.send(JSON.stringify(proto));
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }
+      if (transport === 'direct') {
+        return Boolean(
+          directClientRef.current?.sendMessage(toId, {
+            kind: 'direct-file-proto',
+            transferId,
+            proto,
+          })
+        );
+      }
+      if (transport === 'bc') {
+        signalingRef.current?.sendLocalOnly({
+          type: 'file-proto',
+          transferId,
+          fromId: deviceId,
+          fromShortCode: shortCodeRef.current,
+          toId,
+          proto,
+        });
+        return true;
+      }
+      const targetCode =
+        transferTargetRef.current.get(transferId)?.shortCode ||
+        peerShortCodeMapRef.current.get(toId);
+      const preferred = options?.reliableAllClusters
+        ? undefined
+        : options?.preferredCluster ?? signalingRef.current?.getPreferredCluster(toId);
+      const sent =
+        signalingRef.current?.sendRelay(targetCode, preferred, {
+          type: 'file-proto',
+          transferId,
+          fromId: deviceId,
+          fromShortCode: shortCodeRef.current,
+          toId,
+          proto,
+          clusterId: preferred,
+        }) ?? 0;
+      return sent > 0;
     },
     [deviceId]
   );
 
-  const finalizeRelayReceive = useCallback(
-    (transferId: string, entry: RelayReceiverEntry) => {
-      if (completedTransfersRef.current.has(transferId)) return;
+  const handleIncomingSenderProto = useCallback(
+    (transferId: string, proto: FileProtocolMessage, clusterId?: MqttClusterId) => {
+      const state = getOrCreateSenderAckState(senderAckStateRef.current, transferId);
+      if (clusterId && !state.clusterId) {
+        state.clusterId = clusterId;
+      }
+
+      if (proto.type === 'file-ack') {
+        const totalGuess = Math.max(proto.receivedCount, ...proto.missing, 0) + (proto.missing.length === 0 && proto.complete ? 0 : 0);
+        const existingSize = state.ackedByFile.get(proto.fileIndex)?.size ?? 0;
+        if (proto.complete) {
+          markFileAckProgress(state, proto.fileIndex, Math.max(totalGuess, existingSize, proto.receivedCount), proto.receivedCount, [], true);
+        } else {
+          markFileAckProgress(state, proto.fileIndex, Math.max(totalGuess, proto.receivedCount, existingSize), proto.receivedCount, proto.missing, false);
+        }
+        diagTransferRef.current.chunksAcked = countAckedChunks(state);
+        state.ackSeq += 1;
+        notifySenderWaiters(state);
+        return;
+      }
+
+      if (proto.type === 'transfer-resume') {
+        state.resumeStates = proto.fileStates;
+        for (const fs of proto.fileStates) {
+          if (fs.complete) state.fileComplete.add(fs.fileIndex);
+        }
+        state.ackSeq += 1;
+        notifySenderWaiters(state);
+        return;
+      }
+
+      if (proto.type === 'transfer-ack') {
+        state.transferAckReceived = true;
+        state.transferAckOk = proto.ok;
+        state.verifiedBytes = proto.verifiedBytes;
+        state.transferAckError = proto.error;
+        state.ackSeq += 1;
+        if (proto.ok) {
+          completedTransfersRef.current.add(transferId);
+          pendingSendFilesRef.current.delete(transferId);
+          diagTransferRef.current.status = 'completed';
+          updateTransfer(transferId, (t) => ({
+            ...t,
+            status: 'completed',
+            bytesTransferred: t.totalSize,
+          }));
+        } else {
+          diagTransferRef.current.status = 'error';
+          updateTransfer(transferId, (t) => ({
+            ...t,
+            status: 'error',
+            errorMessage: proto.error || 'Проверка целостности не пройдена',
+          }));
+        }
+        notifySenderWaiters(state);
+        return;
+      }
+
+      if (proto.type === 'transfer-cancel') {
+        cancelledTransfersRef.current.add(transferId);
+        pendingSendFilesRef.current.delete(transferId);
+        notifySenderWaiters(state);
+        updateTransfer(transferId, (t) =>
+          t.status === 'completed' ? t : { ...t, status: 'cancelled' }
+        );
+        return;
+      }
+
+      if (proto.type === 'transfer-error' && !proto.recoverable) {
+        state.transferAckReceived = true;
+        state.transferAckOk = false;
+        state.transferAckError = proto.message;
+        notifySenderWaiters(state);
+        failTransferIfActive(transferId, 'any', proto.message);
+      }
+    },
+    [failTransferIfActive, updateTransfer]
+  );
+
+  const finalizeUnifiedReceive = useCallback(
+    (transferId: string, entry: UnifiedReceiverEntry) => {
+      if (entry.finalized) return;
+      const result = entry.receiver.verifyAllAndBuild();
+
+      const targetTransport = entry.transport;
+      const ackMsg: FileProtocolMessage = {
+        type: 'transfer-ack',
+        transferId,
+        ok: result.ok,
+        verifiedBytes: result.verifiedBytes,
+        files: result.fileResults,
+        error: result.error,
+      };
+
+      // Always send transfer-ack (twice on relay for reliability)
+      const dispatchAck = () => {
+        sendProto(targetTransport, transferId, entry.fromId, ackMsg, {
+          reliableAllClusters: true,
+        });
+        // Also mirror final ack via signaling if the active transport was direct/rtc
+        if (targetTransport !== 'relay') {
+          sendProto('relay', transferId, entry.fromId, ackMsg, { reliableAllClusters: true });
+        }
+      };
+
+      if (!result.ok) {
+        dispatchAck();
+        updateTransfer(transferId, (t) => ({
+          ...t,
+          status: 'error',
+          errorMessage: result.error || 'Не удалось проверить целостность файлов',
+        }));
+        return;
+      }
+
+      entry.finalized = true;
       completedTransfersRef.current.add(transferId);
-      completedRelayIdsRef.current.add(transferId);
       clearAcceptRetries(transferId);
       clearDirectFallback(transferId);
-      cleanupPeerConnection(transferId);
+      if (entry.ackTimer !== null) {
+        window.clearTimeout(entry.ackTimer);
+        entry.ackTimer = null;
+      }
 
-      const results: ReceivedFileResult[] = entry.receiver.buildFileParts().map((f) => ({
+      const receivedFiles: ReceivedFileResult[] = result.files.map((f) => ({
         name: f.name,
         size: f.size,
         type: f.type,
-        url: URL.createObjectURL(new Blob(f.parts, { type: f.type })),
+        sha256: f.sha256,
+        verified: f.verified,
+        url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
       }));
 
-      const totalChunks = entry.receiver.totalChunks;
-      const fromId = entry.fromId;
-      const clusterId = entry.lastClusterId;
-      clearRelayReceiver(transferId);
+      const routeLabel =
+        targetTransport === 'relay'
+          ? 'Релейный канал'
+          : targetTransport === 'bc'
+          ? 'Локальный канал (браузер)'
+          : targetTransport === 'direct'
+          ? 'Прямой канал'
+          : 'WebRTC';
+
+      diagTransferRef.current.status = 'completed';
+      diagTransferRef.current.chunksAcked = entry.receiver.receivedChunks;
+      diagTransferRef.current.chunksTotal = entry.receiver.totalChunks;
 
       updateTransfer(transferId, (t) => ({
         ...t,
         status: 'completed',
         bytesTransferred: t.totalSize,
-        routeLabel: 'Релейный канал',
-        receivedFiles: results,
+        routeLabel,
+        receivedFiles,
       }));
 
-      // Send completion ACK twice across all connected clusters in case one frame drops
-      sendRelayAck(transferId, fromId, totalChunks, [], true, clusterId);
+      dispatchAck();
       window.setTimeout(() => {
-        if (!unmountedRef.current) {
-          sendRelayAck(transferId, fromId, totalChunks, [], true, clusterId);
-        }
+        if (!unmountedRef.current) dispatchAck();
+        if (targetTransport === 'rtc') cleanupPeerConnection(transferId);
       }, 300);
     },
-    [cleanupPeerConnection, clearAcceptRetries, clearDirectFallback, clearRelayReceiver, sendRelayAck, updateTransfer]
+    [cleanupPeerConnection, clearAcceptRetries, clearDirectFallback, sendProto, updateTransfer]
   );
 
-  const streamFilesViaMqttRelay = useCallback(
-    async (transferId: string, toId: string, files: File[]) => {
+  const handleIncomingReceiverProto = useCallback(
+    (
+      transferId: string,
+      fromId: string,
+      transport: ActiveTransport,
+      proto: FileProtocolMessage,
+      clusterId?: MqttClusterId
+    ) => {
+      if (cancelledTransfersRef.current.has(transferId)) return;
+
+      if (proto.type === 'transfer-start') {
+        const check = validateTransferMetadata(proto.files, proto.totalSize);
+        if (!check.ok) {
+          sendProto(transport, transferId, fromId, {
+            type: 'transfer-error',
+            transferId,
+            message: check.error,
+            recoverable: false,
+          });
+          updateTransfer(transferId, (t) => ({ ...t, status: 'error', errorMessage: check.error }));
+          return;
+        }
+
+        // If already finalized (duplicate start after completion), resend transfer-ack
+        const existing = receiverStateRef.current.get(transferId);
+        if (existing?.finalized) {
+          const checkAll = existing.receiver.verifyAllAndBuild();
+          sendProto(
+            transport,
+            transferId,
+            fromId,
+            {
+              type: 'transfer-ack',
+              transferId,
+              ok: checkAll.ok,
+              verifiedBytes: checkAll.verifiedBytes,
+              files: checkAll.fileResults,
+              error: checkAll.error,
+            },
+            { reliableAllClusters: true }
+          );
+          return;
+        }
+
+        activeTransportRef.current.set(transferId, transport);
+        clearAcceptRetries(transferId);
+        clearDirectFallback(transferId);
+        if (transport !== 'rtc') cleanupPeerConnection(transferId);
+
+        let entry = existing;
+        if (!entry) {
+          entry = {
+            receiver: new UnifiedFileReceiver(transferId, proto.files),
+            newSinceAck: 0,
+            startTs: Date.now(),
+            ackTimer: null,
+            fromId,
+            lastClusterId: clusterId,
+            transport,
+            finalized: false,
+          };
+          receiverStateRef.current.set(transferId, entry);
+        } else {
+          entry.transport = transport;
+          if (clusterId) entry.lastClusterId = clusterId;
+        }
+
+        diagTransferRef.current.transferId = transferId;
+        diagTransferRef.current.transport = transport;
+        diagTransferRef.current.chunksTotal = entry.receiver.totalChunks;
+        diagTransferRef.current.chunksAcked = entry.receiver.receivedChunks;
+        diagTransferRef.current.status = 'transferring';
+
+        const routeLabel =
+          transport === 'relay'
+            ? 'Релейный канал'
+            : transport === 'bc'
+            ? 'Локальный канал (браузер)'
+            : transport === 'direct'
+            ? 'Прямой канал'
+            : 'WebRTC';
+
+        updateTransfer(transferId, (t) =>
+          t.status === 'completed'
+            ? t
+            : { ...t, status: 'transferring', routeLabel, bytesTransferred: entry!.receiver.bytesReceived }
+        );
+
+        // Send transfer-resume state so a mid-transfer transport switch skips already-received chunks
+        sendProto(
+          transport,
+          transferId,
+          fromId,
+          {
+            type: 'transfer-resume',
+            transferId,
+            chunkSize: proto.chunkSize,
+            fileStates: entry.receiver.getResumeState(),
+          },
+          { reliableAllClusters: true }
+        );
+        return;
+      }
+
+      const entry = receiverStateRef.current.get(transferId);
+      if (!entry) return;
+      if (clusterId) entry.lastClusterId = clusterId;
+      entry.transport = transport;
+
+      if (proto.type === 'file-start') {
+        updateTransfer(transferId, (t) =>
+          t.status === 'connecting' ? { ...t, status: 'transferring' } : t
+        );
+        return;
+      }
+
+      if (proto.type === 'file-chunk') {
+        if (!proto.dataB64) return;
+        let raw: ArrayBuffer;
+        try {
+          raw = base64ToArrayBuffer(proto.dataB64);
+        } catch {
+          return;
+        }
+        const added = entry.receiver.addChunk(proto.fileIndex, proto.chunkIndex, raw);
+        if (added) {
+          entry.newSinceAck += 1;
+          const bytes = entry.receiver.bytesReceived;
+          const dt = Math.max(0.05, (Date.now() - entry.startTs) / 1000);
+          const speed = bytes / dt;
+          diagTransferRef.current.recvSpeedBps = speed;
+          diagTransferRef.current.chunksAcked = entry.receiver.receivedChunks;
+          updateTransfer(transferId, (t) =>
+            t.status === 'transferring' || t.status === 'connecting'
+              ? { ...t, status: 'transferring', bytesTransferred: bytes, speedBps: speed }
+              : t
+          );
+        }
+
+        const ackNow = () => {
+          const ack = entry.receiver.getFileAck(proto.fileIndex);
+          sendProto(
+            entry.transport,
+            transferId,
+            entry.fromId,
+            {
+              type: 'file-ack',
+              transferId,
+              fileIndex: proto.fileIndex,
+              receivedCount: ack.receivedCount,
+              missing: ack.missing,
+              complete: ack.complete,
+              verified: ack.verified,
+              sha256: ack.sha256,
+            },
+            { preferredCluster: entry.lastClusterId }
+          );
+        };
+
+        if (entry.newSinceAck >= 4 || entry.receiver.isFileComplete(proto.fileIndex)) {
+          entry.newSinceAck = 0;
+          if (entry.ackTimer !== null) {
+            window.clearTimeout(entry.ackTimer);
+            entry.ackTimer = null;
+          }
+          ackNow();
+        } else if (entry.ackTimer === null) {
+          entry.ackTimer = window.setTimeout(() => {
+            entry.ackTimer = null;
+            if (receiverStateRef.current.get(transferId) !== entry || entry.finalized) return;
+            entry.newSinceAck = 0;
+            ackNow();
+          }, 350);
+        }
+        return;
+      }
+
+      if (proto.type === 'file-end') {
+        entry.receiver.setExpectedFileSha256(proto.fileIndex, proto.sha256);
+        const ack = entry.receiver.getFileAck(proto.fileIndex);
+        sendProto(
+          entry.transport,
+          transferId,
+          entry.fromId,
+          {
+            type: 'file-ack',
+            transferId,
+            fileIndex: proto.fileIndex,
+            receivedCount: ack.receivedCount,
+            missing: ack.missing,
+            complete: ack.complete,
+            verified: ack.verified,
+            sha256: ack.sha256,
+          },
+          { reliableAllClusters: true }
+        );
+        return;
+      }
+
+      if (proto.type === 'transfer-complete') {
+        if (entry.finalized) {
+          finalizeUnifiedReceive(transferId, entry);
+          return;
+        }
+        const states = entry.receiver.getResumeState();
+        const allComplete = states.every((s) => s.complete);
+        if (allComplete) {
+          finalizeUnifiedReceive(transferId, entry);
+        } else {
+          sendProto(
+            entry.transport,
+            transferId,
+            entry.fromId,
+            {
+              type: 'transfer-resume',
+              transferId,
+              chunkSize: entry.transport === 'relay' ? RELAY_CHUNK_SIZE_BYTES : CHUNK_SIZE_BYTES,
+              fileStates: states,
+            },
+            { reliableAllClusters: true }
+          );
+        }
+        return;
+      }
+
+      if (proto.type === 'transfer-cancel') {
+        cancelledTransfersRef.current.add(transferId);
+        clearUnifiedReceiver(transferId);
+        cleanupPeerConnection(transferId);
+        updateTransfer(transferId, (t) =>
+          t.status === 'completed' ? t : { ...t, status: 'cancelled' }
+        );
+      }
+    },
+    [
+      cleanupPeerConnection,
+      clearAcceptRetries,
+      clearDirectFallback,
+      clearUnifiedReceiver,
+      finalizeUnifiedReceive,
+      sendProto,
+      updateTransfer,
+    ]
+  );
+
+  const handleIncomingBinaryChunk = useCallback(
+    (fromId: string, transport: ActiveTransport, rawFrame: ArrayBuffer) => {
+      const decoded = decodeBinaryChunkFrame(rawFrame);
+      if (!decoded) return;
+      const { transferId, fileIndex, chunkIndex, payload } = decoded;
+      if (cancelledTransfersRef.current.has(transferId)) return;
+      const entry = receiverStateRef.current.get(transferId);
+      if (!entry) return;
+      entry.transport = transport;
+      const added = entry.receiver.addChunk(fileIndex, chunkIndex, payload);
+      if (added) {
+        const bytes = entry.receiver.bytesReceived;
+        const dt = Math.max(0.05, (Date.now() - entry.startTs) / 1000);
+        const speed = bytes / dt;
+        diagTransferRef.current.recvSpeedBps = speed;
+        diagTransferRef.current.chunksAcked = entry.receiver.receivedChunks;
+        updateTransfer(transferId, (t) =>
+          t.status === 'transferring' || t.status === 'connecting'
+            ? { ...t, status: 'transferring', bytesTransferred: bytes, speedBps: speed }
+            : t
+        );
+      }
+      if (entry.receiver.isFileComplete(fileIndex)) {
+        const ack = entry.receiver.getFileAck(fileIndex);
+        sendProto(transport, transferId, fromId, {
+          type: 'file-ack',
+          transferId,
+          fileIndex,
+          receivedCount: ack.receivedCount,
+          missing: ack.missing,
+          complete: true,
+        });
+      }
+    },
+    [sendProto, updateTransfer]
+  );
+
+  /**
+   * Unified streaming sender across all 4 transports (webrtc, peerjs/direct, bc, relay).
+   * - Streams lazily via File.slice() (never loads entire files into RAM)
+   * - Computes incremental SHA-256 while streaming
+   * - Honors bounded backpressure via waitForBufferedAmountLow()
+   * - Resumes from receiver-reported missing chunks on transport switch
+   * - Transitions to 'verifying' after sending and NEVER marks 'completed' until receiver sends transfer-ack { ok: true }
+   */
+  const streamFilesUnified = useCallback(
+    async (
+      transferId: string,
+      toId: string,
+      files: File[],
+      transport: ActiveTransport,
+      pc?: RTCPeerConnection
+    ) => {
       if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
-      activeTransportRef.current.set(transferId, 'relay');
+      if (completedTransfersRef.current.has(transferId)) return;
+
+      activeTransportRef.current.set(transferId, transport);
       clearRequestRetries(transferId);
 
-      updateTransfer(transferId, (t) => ({
-        ...t,
+      const protoTransport: FileTransportKind =
+        transport === 'rtc' ? 'webrtc' : transport === 'direct' ? 'peerjs' : transport;
+      const chunkSize = transport === 'relay' ? RELAY_CHUNK_SIZE_BYTES : CHUNK_SIZE_BYTES;
+      const plan = buildOutgoingPlan(
+        files.map((f) => ({ name: f.name, size: f.size, type: f.type || 'application/octet-stream' })),
+        chunkSize
+      );
+
+      let routeLabel = 'Релейный канал';
+      if (transport === 'bc') routeLabel = 'Локальный канал (браузер)';
+      else if (transport === 'direct') routeLabel = 'Прямой канал';
+      else if (transport === 'rtc' && pc) routeLabel = await detectRouteLabel(pc);
+
+      const state = getOrCreateSenderAckState(senderAckStateRef.current, transferId);
+      diagTransferRef.current = {
+        transferId,
+        transport,
+        sendSpeedBps: 0,
+        recvSpeedBps: null,
+        chunksSent: 0,
+        chunksAcked: countAckedChunks(state),
+        chunksTotal: plan.totalChunks,
         status: 'transferring',
-        routeLabel: 'Релейный канал',
-        bytesTransferred: 0,
-      }));
+      };
 
       const isAborted = () =>
         unmountedRef.current ||
         cancelledTransfersRef.current.has(transferId) ||
-        activeTransportRef.current.get(transferId) !== 'relay';
+        activeTransportRef.current.get(transferId) !== transport;
 
       const waitForBroker = async (maxMs: number): Promise<boolean> => {
+        if (transport !== 'relay') return true;
         const deadline = Date.now() + maxMs;
         while (!isAborted() && Date.now() < deadline) {
           if (signalingRef.current?.hasAnyBrokerConnected()) return true;
@@ -543,566 +1093,326 @@ export const P2PTransferSection: React.FC = () => {
         return Boolean(!isAborted() && signalingRef.current?.hasAnyBrokerConnected());
       };
 
-      const targetCode =
-        transferTargetRef.current.get(transferId)?.shortCode ||
-        peerShortCodeMapRef.current.get(toId);
-
-      const descriptors: FileDescriptor[] = files.map((f) => ({
-        name: f.name,
-        size: f.size,
-        type: f.type || 'application/octet-stream',
+      updateTransfer(transferId, (t) => ({
+        ...t,
+        status: 'transferring',
+        routeLabel,
       }));
-      const totalSize = descriptors.reduce((sum, f) => sum + f.size, 0);
-
-      const state: RelaySenderState = {
-        ackedDone: false,
-        receivedCount: 0,
-        missing: [],
-        ackSeq: 0,
-        waiters: [],
-      };
-      relaySenderStateRef.current.set(transferId, state);
 
       const startTs = Date.now();
+      let sentBytes = 0;
+      let sentChunks = 0;
+
+      const sendBinaryPayload = async (
+        fileIndex: number,
+        chunkIndex: number,
+        data: ArrayBuffer
+      ): Promise<boolean> => {
+        if (transport === 'rtc') {
+          const dc = dcMapRef.current.get(transferId);
+          if (!dc || dc.readyState !== 'open') return false;
+          if (dc.bufferedAmount > 512 * 1024) {
+            const drained = await waitForBufferedAmountLow(dc, 256 * 1024, 15_000, isAborted);
+            if (!drained) return false;
+          }
+          try {
+            dc.send(encodeBinaryChunkFrame(transferId, fileIndex, chunkIndex, data));
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        if (transport === 'direct') {
+          const client = directClientRef.current;
+          if (!client || !client.hasDirectConnection(toId)) return false;
+          const dc = client.getDataChannel(toId);
+          if (dc && dc.bufferedAmount > 512 * 1024) {
+            const drained = await waitForBufferedAmountLow(dc, 256 * 1024, 15_000, isAborted);
+            if (!drained) return false;
+          }
+          return client.sendRawBinary(toId, encodeBinaryChunkFrame(transferId, fileIndex, chunkIndex, data));
+        }
+        if (transport === 'bc') {
+          signalingRef.current?.sendLocalOnly({
+            type: 'bc-chunk',
+            transferId,
+            fromId: deviceId,
+            toId,
+            data: encodeBinaryChunkFrame(transferId, fileIndex, chunkIndex, data),
+          });
+          return true;
+        }
+        // MQTT Relay JSON base64 chunk
+        const ok = sendProto(
+          'relay',
+          transferId,
+          toId,
+          {
+            type: 'file-chunk',
+            transferId,
+            fileIndex,
+            chunkIndex,
+            offset: chunkIndex * chunkSize,
+            size: data.byteLength,
+            totalChunks: plan.descriptors[fileIndex].totalChunks,
+            dataB64: arrayBufferToBase64(data),
+          },
+          { preferredCluster: state.clusterId }
+        );
+        return ok;
+      };
+
+      const switchToFallback = () => {
+        if (isAborted() || state.transferAckReceived) return;
+        const peerSource = transferPeerSourceRef.current.get(transferId) || 'network';
+        cleanupPeerConnection(transferId);
+        if (peerSource === 'local-tab' && transport !== 'bc') {
+          void streamFilesUnified(transferId, toId, files, 'bc');
+        } else if (transport !== 'relay') {
+          void streamFilesUnified(transferId, toId, files, 'relay');
+        }
+      };
 
       try {
-        if (!(await waitForBroker(10000))) {
+        if (!(await waitForBroker(12_000))) {
           throw new Error('Нет подключения к сети для передачи');
         }
         if (isAborted()) return;
 
-        const chunks = await packFilesIntoChunks(files, RELAY_CHUNK_SIZE_BYTES);
-        if (isAborted()) return;
-        const totalChunks = chunks.length;
-
-        // 1. Handshake ws-start across all connected clusters until receiver ACKs
-        let startAcked = false;
-        for (let attempt = 0; attempt < 6 && !isAborted(); attempt++) {
-          if (!(await waitForBroker(10000))) {
-            throw new Error('Соединение с сетью потеряно');
-          }
-          const prevAck = state.ackSeq;
-          signalingRef.current?.sendRelay(targetCode, undefined, {
-            type: 'ws-start',
-            transferId,
-            fromId: deviceId,
-            fromShortCode: shortCodeRef.current,
-            toId,
-            totalChunks,
-            files: descriptors,
-            totalSize,
-          });
-          const gotAck = await waitForRelayAck(state, prevAck, 1800, isAborted);
-          if (gotAck || state.ackedDone) {
-            startAcked = true;
-            break;
-          }
-        }
-        if (isAborted()) return;
-        if (!startAcked && !state.ackedDone) {
-          throw new Error('Получатель не отвечает');
-        }
-
-        const sendChunk = (seq: number, broadcastAll: boolean) => {
-          if (seq < 0 || seq >= totalChunks || isAborted()) return;
-          const preferred = broadcastAll
-            ? undefined
-            : signalingRef.current?.getPreferredCluster(toId) || state.clusterId;
-          signalingRef.current?.sendRelay(targetCode, preferred, {
-            type: 'ws-chunk',
-            transferId,
-            fromId: deviceId,
-            toId,
-            seq,
-            dataB64: arrayBufferToBase64(chunks[seq]),
-          });
-        };
-
-        const sendEnd = () => {
-          signalingRef.current?.sendRelay(targetCode, undefined, {
-            type: 'ws-end',
-            transferId,
-            fromId: deviceId,
-            toId,
-            totalChunks,
-          });
-        };
-
-        const updateProgressFromAck = () => {
-          const ackedBytes = state.ackedDone
-            ? totalSize
-            : Math.min(Math.max(0, totalSize - 1), state.receivedCount * RELAY_CHUNK_SIZE_BYTES);
-          const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
-          updateTransfer(transferId, (t) =>
-            t.status === 'transferring'
-              ? { ...t, bytesTransferred: ackedBytes, speedBps: ackedBytes / dt }
-              : t
-          );
-        };
-
-        // 2. Sliding-window indexed transfer with adaptive pacing & selective retransmit
-        const WINDOW_SIZE = 4;
-        let pacingMs = 35;
-        let nextSeq = 0;
-        let stallRetries = 0;
-        let lastReceivedCount = state.receivedCount;
-
-        while (!state.ackedDone && !isAborted()) {
-          if (!(await waitForBroker(10000))) {
-            throw new Error('Соединение с сетью потеряно');
-          }
-          if (isAborted()) return;
-
-          const missingKnown = state.missing.filter((m) => m < nextSeq);
-          const prevAck = state.ackSeq;
-          const sentWindow: number[] = [];
-
-          if (missingKnown.length > 0) {
-            pacingMs = Math.min(120, pacingMs + 25);
-            const batch = missingKnown.slice(0, WINDOW_SIZE);
-            for (const seq of batch) {
-              if (isAborted() || state.ackedDone) break;
-              sendChunk(seq, true); // Retransmit missing across all clusters
-              sentWindow.push(seq);
-              await new Promise((r) => window.setTimeout(r, pacingMs));
-            }
-            if (nextSeq >= totalChunks && !state.ackedDone && !isAborted()) {
-              sendEnd();
-            }
-          } else if (nextSeq < totalChunks) {
-            const endSeq = Math.min(totalChunks, nextSeq + WINDOW_SIZE);
-            for (let seq = nextSeq; seq < endSeq; seq++) {
-              if (isAborted() || state.ackedDone) break;
-              sendChunk(seq, false);
-              sentWindow.push(seq);
-              await new Promise((r) => window.setTimeout(r, pacingMs));
-            }
-            nextSeq = endSeq;
-            if (nextSeq >= totalChunks && !state.ackedDone && !isAborted()) {
-              sendEnd();
-            }
-          } else {
-            // All chunks dispatched once; request status from receiver
-            sendEnd();
-          }
-
-          if (state.ackedDone || isAborted()) break;
-
-          // Wait up to 2200ms for receiver ACK covering this batch or reporting gaps
-          const deadline = Date.now() + 2200;
-          let waitAckSeq = prevAck;
-          let gotAnyAck = false;
-          while (!state.ackedDone && !isAborted()) {
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) break;
-            const woke = await waitForRelayAck(state, waitAckSeq, remaining, isAborted);
-            if (!woke) break;
-            gotAnyAck = true;
-            waitAckSeq = state.ackSeq;
-            updateProgressFromAck();
-            if (state.ackedDone) break;
-            const hasGap = state.missing.some((m) => m < nextSeq);
-            if (hasGap || state.receivedCount >= nextSeq) {
+        // 1. Handshake transfer-start and wait for transfer-resume
+        const startMsg = buildTransferStartMessage(transferId, plan, protoTransport);
+        if (transport === 'relay') {
+          let acked = false;
+          for (let attempt = 0; attempt < 6 && !isAborted(); attempt++) {
+            const prevAck = state.ackSeq;
+            sendProto('relay', transferId, toId, startMsg, { reliableAllClusters: true });
+            const got = await waitForSenderAck(state, prevAck, 2000, isAborted);
+            if (got || state.transferAckReceived) {
+              acked = true;
               break;
             }
           }
+          if (!acked && !state.transferAckReceived && !isAborted()) {
+            throw new Error('Получатель не отвечает');
+          }
+        } else {
+          if (!sendProto(transport, transferId, toId, startMsg)) {
+            switchToFallback();
+            return;
+          }
+        }
 
-          if (state.ackedDone || isAborted()) break;
+        // 2. Stream each file lazily via File.slice()
+        for (let fIdx = 0; fIdx < files.length; fIdx++) {
+          if (isAborted() || state.transferAckReceived) return;
+          const file = files[fIdx];
+          const desc = plan.descriptors[fIdx];
 
-          if (state.receivedCount > lastReceivedCount) {
-            lastReceivedCount = state.receivedCount;
-            stallRetries = 0;
-            if (!state.missing.some((m) => m < nextSeq)) {
-              pacingMs = Math.max(30, pacingMs - 5);
-            }
-            updateProgressFromAck();
-          } else if (!gotAnyAck) {
-            stallRetries++;
-            pacingMs = Math.min(120, pacingMs + 25);
-            if (stallRetries >= 6) {
-              throw new Error('Передача прервалась — нет ответа от получателя');
-            }
-            // Re-send last dispatched window across all clusters on silent timeout
-            const resendList =
-              sentWindow.length > 0
-                ? sentWindow
-                : nextSeq > 0
-                ? Array.from(
-                    { length: Math.min(WINDOW_SIZE, nextSeq) },
-                    (_, i) => nextSeq - Math.min(WINDOW_SIZE, nextSeq) + i
-                  )
-                : [];
-            for (const seq of resendList) {
-              if (isAborted() || state.ackedDone) break;
-              sendChunk(seq, true);
+          sendProto(transport, transferId, toId, {
+            type: 'file-start',
+            transferId,
+            fileIndex: fIdx,
+            name: desc.name,
+            size: desc.size,
+            mime: desc.type,
+            chunkSize: desc.chunkSize,
+            totalChunks: desc.totalChunks,
+          });
+
+          const hasher = new Sha256Hasher();
+          const resumeForFile = state.resumeStates?.find((s) => s.fileIndex === fIdx);
+          const ackedSet = state.ackedByFile.get(fIdx) ?? new Set<number>();
+          const indicesToSend = computeRemainingChunkIndices(
+            desc.totalChunks,
+            ackedSet,
+            resumeForFile
+          );
+          const needsSet = new Set(indicesToSend);
+
+          // Hash full file incrementally in slices while sending needed chunks (constant memory!)
+          if (transport === 'relay') {
+            let pacingMs = 35;
+            const WINDOW = 4;
+            let inWindow = 0;
+
+            for (let cIdx = 0; cIdx < desc.totalChunks; cIdx++) {
+              if (isAborted() || state.transferAckReceived) return;
+              const buf = await readFileChunk(file, cIdx * chunkSize, chunkSize);
+              hasher.update(buf);
+              if (!needsSet.has(cIdx)) {
+                sentBytes += buf.byteLength;
+                continue;
+              }
+              const ok = await sendBinaryPayload(fIdx, cIdx, buf);
+              if (!ok) {
+                if (!(await waitForBroker(10_000))) throw new Error('Соединение с сетью потеряно');
+                await sendBinaryPayload(fIdx, cIdx, buf);
+              }
+              sentBytes += buf.byteLength;
+              sentChunks += 1;
+              inWindow += 1;
+              const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
+              const speed = sentBytes / dt;
+              diagTransferRef.current.sendSpeedBps = speed;
+              diagTransferRef.current.chunksSent = sentChunks;
+              updateTransfer(transferId, (t) =>
+                t.status === 'transferring'
+                  ? { ...t, bytesTransferred: Math.min(t.totalSize - 1, sentBytes), speedBps: speed }
+                  : t
+              );
               await new Promise((r) => window.setTimeout(r, pacingMs));
+
+              if (inWindow >= WINDOW) {
+                inWindow = 0;
+                const prevAck = state.ackSeq;
+                const woke = await waitForSenderAck(state, prevAck, 1800, isAborted);
+                if (!woke) pacingMs = Math.min(110, pacingMs + 20);
+                else pacingMs = Math.max(25, pacingMs - 5);
+              }
             }
           } else {
-            // ACK arrived with no progress (still waiting on missing chunks)
-            stallRetries++;
-            if (stallRetries >= 6) {
-              throw new Error('Не удалось доставить все фрагменты файла');
+            for (let cIdx = 0; cIdx < desc.totalChunks; cIdx++) {
+              if (isAborted() || state.transferAckReceived) return;
+              const buf = await readFileChunk(file, cIdx * chunkSize, chunkSize);
+              hasher.update(buf);
+              if (!needsSet.has(cIdx)) {
+                sentBytes += buf.byteLength;
+                continue;
+              }
+              const ok = await sendBinaryPayload(fIdx, cIdx, buf);
+              if (!ok) {
+                switchToFallback();
+                return;
+              }
+              sentBytes += buf.byteLength;
+              sentChunks += 1;
+              const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
+              const speed = sentBytes / dt;
+              diagTransferRef.current.sendSpeedBps = speed;
+              diagTransferRef.current.chunksSent = sentChunks;
+              updateTransfer(transferId, (t) =>
+                t.status === 'transferring'
+                  ? { ...t, bytesTransferred: Math.min(Math.max(0, t.totalSize - 1), sentBytes), speedBps: speed }
+                  : t
+              );
+            }
+          }
+
+          const sha256 = hasher.digestHex();
+          sendProto(
+            transport,
+            transferId,
+            toId,
+            {
+              type: 'file-end',
+              transferId,
+              fileIndex: fIdx,
+              size: desc.size,
+              totalChunks: desc.totalChunks,
+              sha256,
+            },
+            { reliableAllClusters: transport === 'relay' }
+          );
+        }
+
+        // 3. Move to 'verifying' and wait for receiver transfer-ack (with selective missing-chunk retransmit on relay)
+        if (isAborted() || state.transferAckReceived) return;
+        diagTransferRef.current.status = 'verifying';
+        updateTransfer(transferId, (t) =>
+          t.status === 'completed' ? t : { ...t, status: 'verifying' }
+        );
+
+        const maxVerifyAttempts = transport === 'relay' ? 8 : 5;
+        for (let attempt = 0; attempt < maxVerifyAttempts && !state.transferAckReceived && !isAborted(); attempt++) {
+          const prevAck = state.ackSeq;
+          sendProto(
+            transport,
+            transferId,
+            toId,
+            {
+              type: 'transfer-complete',
+              transferId,
+              totalFiles: files.length,
+              totalBytes: plan.totalSize,
+            },
+            { reliableAllClusters: true }
+          );
+
+          await waitForSenderAck(state, prevAck, 2200, isAborted);
+          if (state.transferAckReceived || isAborted()) break;
+
+          // If receiver replied with transfer-resume listing missing chunks, retransmit ONLY missing ones
+          if (state.resumeStates) {
+            for (const fs of state.resumeStates) {
+              if (fs.complete || fs.missing.length === 0) continue;
+              const file = files[fs.fileIndex];
+              if (!file) continue;
+              for (const missingIdx of fs.missing.slice(0, 16)) {
+                if (isAborted() || state.transferAckReceived) break;
+                const buf = await readFileChunk(file, missingIdx * chunkSize, chunkSize);
+                if (transport === 'relay') {
+                  sendProto(
+                    'relay',
+                    transferId,
+                    toId,
+                    {
+                      type: 'file-chunk',
+                      transferId,
+                      fileIndex: fs.fileIndex,
+                      chunkIndex: missingIdx,
+                      offset: missingIdx * chunkSize,
+                      size: buf.byteLength,
+                      totalChunks: plan.descriptors[fs.fileIndex].totalChunks,
+                      dataB64: arrayBufferToBase64(buf),
+                    },
+                    { reliableAllClusters: true }
+                  );
+                  await new Promise((r) => window.setTimeout(r, 45));
+                } else {
+                  await sendBinaryPayload(fs.fileIndex, missingIdx, buf);
+                }
+              }
             }
           }
         }
 
-        if (isAborted()) return;
-
-        if (state.ackedDone) {
-          completedTransfersRef.current.add(transferId);
-          updateTransfer(transferId, (t) => ({
-            ...t,
-            status: 'completed',
-            bytesTransferred: t.totalSize,
-          }));
-          pendingSendFilesRef.current.delete(transferId);
+        if (!state.transferAckReceived && !isAborted()) {
+          // If direct/rtc timed out awaiting ack, allow seamless relay resume before failing
+          if (transport === 'rtc' || transport === 'direct') {
+            switchToFallback();
+            return;
+          }
+          throw new Error('Получатель не подтвердил целостность файлов');
         }
       } catch (err) {
         if (!isAborted()) {
           failTransferIfActive(
             transferId,
-            'relay',
+            transport,
             err instanceof Error ? err.message : 'Ошибка передачи'
           );
           pendingSendFilesRef.current.delete(transferId);
         }
       } finally {
-        relaySenderStateRef.current.delete(transferId);
-      }
-    },
-    [clearRequestRetries, deviceId, failTransferIfActive, updateTransfer]
-  );
-
-  const streamFilesViaBroadcast = useCallback(
-    async (transferId: string, toId: string, files: File[]) => {
-      if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
-      activeTransportRef.current.set(transferId, 'bc');
-      clearRequestRetries(transferId);
-
-      updateTransfer(transferId, (t) => ({
-        ...t,
-        status: 'transferring',
-        routeLabel: 'Локальный канал (браузер)',
-      }));
-
-      let totalSent = 0;
-      const startTs = Date.now();
-      try {
-        for (let i = 0; i < files.length; i++) {
-          if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
-          const file = files[i];
-          const startFrame: ControlFrame = {
-            kind: 'file-start',
-            fileIndex: i,
-            name: file.name,
-            size: file.size,
-            mime: file.type || 'application/octet-stream',
-          };
-          signalingRef.current?.sendLocalOnly({
-            type: 'bc-frame',
-            transferId,
-            fromId: deviceId,
-            toId,
-            frame: JSON.stringify(startFrame),
-          });
-
-          const buffer = await file.arrayBuffer();
-          const chunks = sliceBufferIntoChunks(buffer, CHUNK_SIZE_BYTES);
-          for (const chunk of chunks) {
-            if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
-            signalingRef.current?.sendLocalOnly({
-              type: 'bc-chunk',
-              transferId,
-              fromId: deviceId,
-              toId,
-              data: chunk,
-            });
-            totalSent += chunk.byteLength;
-            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
-            updateTransfer(transferId, (t) => ({
-              ...t,
-              bytesTransferred: totalSent,
-              speedBps: totalSent / dt,
-            }));
-          }
-
-          signalingRef.current?.sendLocalOnly({
-            type: 'bc-frame',
-            transferId,
-            fromId: deviceId,
-            toId,
-            frame: JSON.stringify({ kind: 'file-end', fileIndex: i } satisfies ControlFrame),
-          });
+        if (state.transferAckReceived || cancelledTransfersRef.current.has(transferId)) {
+          senderAckStateRef.current.delete(transferId);
         }
-
-        signalingRef.current?.sendLocalOnly({
-          type: 'bc-frame',
-          transferId,
-          fromId: deviceId,
-          toId,
-          frame: JSON.stringify({ kind: 'transfer-complete' } satisfies ControlFrame),
-        });
-
-        completedTransfersRef.current.add(transferId);
-        updateTransfer(transferId, (t) => ({
-          ...t,
-          status: 'completed',
-          bytesTransferred: t.totalSize,
-        }));
-        pendingSendFilesRef.current.delete(transferId);
-      } catch (err) {
-        failTransferIfActive(
-          transferId,
-          'bc',
-          err instanceof Error ? err.message : 'Ошибка локальной передачи'
-        );
-      }
-    },
-    [clearRequestRetries, deviceId, failTransferIfActive, updateTransfer]
-  );
-
-  const streamFilesViaDirectClient = useCallback(
-    async (transferId: string, toDeviceId: string, files: File[]) => {
-      if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
-      const client = directClientRef.current;
-      const peerSource = transferPeerSourceRef.current.get(transferId) || 'network';
-
-      if (!client || !client.hasDirectConnection(toDeviceId)) {
-        // Direct link is gone before first byte — switch cleanly to relay or BC
-        if (peerSource === 'local-tab') {
-          void streamFilesViaBroadcast(transferId, toDeviceId, files);
-        } else {
-          void streamFilesViaMqttRelay(transferId, toDeviceId, files);
-        }
-        return;
-      }
-
-      activeTransportRef.current.set(transferId, 'direct');
-      clearRequestRetries(transferId);
-
-      updateTransfer(transferId, (t) => ({
-        ...t,
-        status: 'transferring',
-        routeLabel: 'Прямой канал',
-      }));
-
-      let totalSent = 0;
-      const startTs = Date.now();
-      try {
-        for (let i = 0; i < files.length; i++) {
-          if (
-            cancelledTransfersRef.current.has(transferId) ||
-            unmountedRef.current ||
-            activeTransportRef.current.get(transferId) !== 'direct'
-          ) {
-            return;
-          }
-          const file = files[i];
-          const startFrame: ControlFrame = {
-            kind: 'file-start',
-            fileIndex: i,
-            name: file.name,
-            size: file.size,
-            mime: file.type || 'application/octet-stream',
-          };
-          const startOk = client.sendMessage(toDeviceId, {
-            kind: 'direct-control-frame',
-            transferId,
-            frame: JSON.stringify(startFrame),
-          });
-          if (!startOk) {
-            throw new Error('Соединение закрыто во время передачи');
-          }
-
-          const buffer = await file.arrayBuffer();
-          const chunks = sliceBufferIntoChunks(buffer, CHUNK_SIZE_BYTES);
-          for (const chunk of chunks) {
-            if (
-              cancelledTransfersRef.current.has(transferId) ||
-              unmountedRef.current ||
-              activeTransportRef.current.get(transferId) !== 'direct'
-            ) {
-              return;
-            }
-            let guard = 0;
-            while (client.getBufferedAmount(toDeviceId) > 512 * 1024 && guard < 120) {
-              await new Promise((r) => window.setTimeout(r, 25));
-              guard++;
-            }
-            const ok = client.sendBinary(toDeviceId, transferId, chunk);
-            if (!ok) {
-              throw new Error('Соединение закрыто во время передачи');
-            }
-            totalSent += chunk.byteLength;
-            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
-            updateTransfer(transferId, (t) => ({
-              ...t,
-              bytesTransferred: totalSent,
-              speedBps: totalSent / dt,
-            }));
-          }
-
-          client.sendMessage(toDeviceId, {
-            kind: 'direct-control-frame',
-            transferId,
-            frame: JSON.stringify({ kind: 'file-end', fileIndex: i } satisfies ControlFrame),
-          });
-        }
-
-        const endOk = client.sendMessage(toDeviceId, {
-          kind: 'direct-control-frame',
-          transferId,
-          frame: JSON.stringify({ kind: 'transfer-complete' } satisfies ControlFrame),
-        });
-        if (!endOk) {
-          throw new Error('Соединение закрыто перед завершением');
-        }
-
-        completedTransfersRef.current.add(transferId);
-        updateTransfer(transferId, (t) => ({
-          ...t,
-          status: 'completed',
-          bytesTransferred: t.totalSize,
-        }));
-        pendingSendFilesRef.current.delete(transferId);
-      } catch (err) {
-        if (
-          totalSent === 0 &&
-          !cancelledTransfersRef.current.has(transferId) &&
-          !unmountedRef.current
-        ) {
-          if (peerSource === 'local-tab') {
-            void streamFilesViaBroadcast(transferId, toDeviceId, files);
-          } else {
-            void streamFilesViaMqttRelay(transferId, toDeviceId, files);
-          }
-          return;
-        }
-        failTransferIfActive(
-          transferId,
-          'direct',
-          err instanceof Error ? err.message : 'Ошибка передачи'
-        );
       }
     },
     [
+      cleanupPeerConnection,
       clearRequestRetries,
+      detectRouteLabel,
+      deviceId,
       failTransferIfActive,
-      streamFilesViaBroadcast,
-      streamFilesViaMqttRelay,
+      sendProto,
       updateTransfer,
     ]
   );
 
-  const streamFilesOverChannel = useCallback(
-    async (transferId: string, dc: RTCDataChannel, files: File[], pc: RTCPeerConnection) => {
-      if (
-        cancelledTransfersRef.current.has(transferId) ||
-        unmountedRef.current ||
-        activeTransportRef.current.get(transferId) !== 'rtc'
-      ) {
-        return;
-      }
-      const route = await detectRouteLabel(pc);
-      if (activeTransportRef.current.get(transferId) !== 'rtc') return;
-
-      updateTransfer(transferId, (t) => ({
-        ...t,
-        status: 'transferring',
-        routeLabel: route,
-      }));
-
-      let totalSent = 0;
-      const startTs = Date.now();
-      dc.bufferedAmountLowThreshold = 256 * 1024;
-
-      const waitBufferDrain = () =>
-        new Promise<void>((resolve) => {
-          if (dc.bufferedAmount <= 512 * 1024 || dc.readyState !== 'open') {
-            resolve();
-            return;
-          }
-          const onLow = () => {
-            dc.removeEventListener('bufferedamountlow', onLow);
-            resolve();
-          };
-          dc.addEventListener('bufferedamountlow', onLow);
-        });
-
-      try {
-        for (let i = 0; i < files.length; i++) {
-          if (
-            cancelledTransfersRef.current.has(transferId) ||
-            unmountedRef.current ||
-            activeTransportRef.current.get(transferId) !== 'rtc'
-          ) {
-            return;
-          }
-          const file = files[i];
-          const startFrame: ControlFrame = {
-            kind: 'file-start',
-            fileIndex: i,
-            name: file.name,
-            size: file.size,
-            mime: file.type || 'application/octet-stream',
-          };
-          dc.send(JSON.stringify(startFrame));
-
-          const buffer = await file.arrayBuffer();
-          const chunks = sliceBufferIntoChunks(buffer, CHUNK_SIZE_BYTES);
-          for (const chunk of chunks) {
-            if (
-              cancelledTransfersRef.current.has(transferId) ||
-              unmountedRef.current ||
-              activeTransportRef.current.get(transferId) !== 'rtc'
-            ) {
-              return;
-            }
-            if (dc.readyState !== 'open') {
-              throw new Error('Канал передачи закрыт');
-            }
-            if (dc.bufferedAmount > 512 * 1024) {
-              await waitBufferDrain();
-            }
-            dc.send(chunk);
-            totalSent += chunk.byteLength;
-
-            const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
-            updateTransfer(transferId, (t) => ({
-              ...t,
-              bytesTransferred: totalSent,
-              speedBps: totalSent / dt,
-            }));
-          }
-
-          dc.send(JSON.stringify({ kind: 'file-end', fileIndex: i } satisfies ControlFrame));
-        }
-
-        dc.send(JSON.stringify({ kind: 'transfer-complete' } satisfies ControlFrame));
-        completedTransfersRef.current.add(transferId);
-        updateTransfer(transferId, (t) => ({
-          ...t,
-          status: 'completed',
-          bytesTransferred: t.totalSize,
-        }));
-        pendingSendFilesRef.current.delete(transferId);
-      } catch (err) {
-        failTransferIfActive(
-          transferId,
-          'rtc',
-          err instanceof Error ? err.message : 'Ошибка передачи'
-        );
-      }
-    },
-    [detectRouteLabel, failTransferIfActive, updateTransfer]
-  );
-
   const setupReceiverDataChannel = useCallback(
-    (transferId: string, dc: RTCDataChannel, pc: RTCPeerConnection, totalSize: number) => {
+    (transferId: string, dc: RTCDataChannel, pc: RTCPeerConnection, fromId: string) => {
       dc.binaryType = 'arraybuffer';
-      const assembler = new IncomingFileAssembler(totalSize);
-      assemblersRef.current.set(transferId, assembler);
-      const startTs = Date.now();
 
       dc.onopen = async () => {
         if (
@@ -1126,60 +1436,31 @@ export const P2PTransferSection: React.FC = () => {
       };
 
       dc.onmessage = (ev) => {
-        if (activeTransportRef.current.get(transferId) !== 'rtc') {
-          const cur = activeTransportRef.current.get(transferId);
-          if (cur && cur !== 'rtc') return;
-          activeTransportRef.current.set(transferId, 'rtc');
-        }
         if (typeof ev.data === 'string') {
           try {
-            const frame = JSON.parse(ev.data) as ControlFrame;
-            const allDone = assembler.handleControlFrame(frame);
-            if (allDone) {
-              completedTransfersRef.current.add(transferId);
-              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
-                name: f.name,
-                size: f.size,
-                type: f.type,
-                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
-              }));
-              updateTransfer(transferId, (t) => ({
-                ...t,
-                status: 'completed',
-                bytesTransferred: t.totalSize,
-                receivedFiles: results,
-              }));
-              window.setTimeout(() => cleanupPeerConnection(transferId), 1000);
-            }
+            const proto = JSON.parse(ev.data) as FileProtocolMessage;
+            handleIncomingReceiverProto(transferId, fromId, 'rtc', proto);
           } catch {
-            // Ignore
+            // Ignore malformed protocol message
           }
           return;
         }
-
         if (ev.data instanceof ArrayBuffer) {
-          const received = assembler.pushBinaryChunk(ev.data);
-          const dt = Math.max(0.05, (Date.now() - startTs) / 1000);
-          updateTransfer(transferId, (t) => ({
-            ...t,
-            status: 'transferring',
-            bytesTransferred: received,
-            speedBps: received / dt,
-          }));
+          handleIncomingBinaryChunk(fromId, 'rtc', ev.data);
         }
       };
 
       dc.onerror = () => {
-        // Only surface an error if WebRTC is actually the active, unfinished transport
         failTransferIfActive(transferId, 'rtc', 'Соединение прервано');
       };
     },
     [
-      cleanupPeerConnection,
       clearAcceptRetries,
       clearDirectFallback,
       detectRouteLabel,
       failTransferIfActive,
+      handleIncomingBinaryChunk,
+      handleIncomingReceiverProto,
       updateTransfer,
     ]
   );
@@ -1216,24 +1497,28 @@ export const P2PTransferSection: React.FC = () => {
         }
         cleanupPeerConnection(transferId);
         if (peerSource === 'local-tab') {
-          void streamFilesViaBroadcast(transferId, toId, files);
+          void streamFilesUnified(transferId, toId, files, 'bc');
         } else {
-          void streamFilesViaMqttRelay(transferId, toId, files);
+          void streamFilesUnified(transferId, toId, files, 'relay');
         }
       };
 
+      const rtcConfig = await loadRtcConfiguration();
+      if (cancelledTransfersRef.current.has(transferId) || unmountedRef.current) return;
+
       let pc: RTCPeerConnection;
       try {
-        pc = new RTCPeerConnection(RTC_CONFIG);
+        pc = new RTCPeerConnection(rtcConfig);
       } catch {
         triggerFallback();
         return;
       }
       pcMapRef.current.set(transferId, pc);
 
+      // Longer ICE timeout (12s) on real mobile/NAT networks; fast (2.5s) on same-browser tabs
       fallbackTimer = window.setTimeout(
         triggerFallback,
-        peerSource === 'local-tab' ? 2000 : 4500
+        peerSource === 'local-tab' ? 2500 : 12_000
       );
 
       pc.onicecandidate = (e) => {
@@ -1254,6 +1539,15 @@ export const P2PTransferSection: React.FC = () => {
           !opened
         ) {
           triggerFallback();
+        } else if (
+          opened &&
+          (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') &&
+          !completedTransfersRef.current.has(transferId) &&
+          !cancelledTransfersRef.current.has(transferId)
+        ) {
+          // Mid-transfer drop: automatically resume over MQTT relay
+          cleanupPeerConnection(transferId);
+          void streamFilesUnified(transferId, toId, files, 'relay');
         }
       };
       pc.onconnectionstatechange = checkFailed;
@@ -1277,7 +1571,18 @@ export const P2PTransferSection: React.FC = () => {
             window.clearTimeout(fallbackTimer);
             fallbackTimer = null;
           }
-          void streamFilesOverChannel(transferId, dc, files, pc);
+          void streamFilesUnified(transferId, toId, files, 'rtc', pc);
+        };
+
+        dc.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            try {
+              const proto = JSON.parse(ev.data) as FileProtocolMessage;
+              handleIncomingSenderProto(transferId, proto);
+            } catch {
+              // Ignore
+            }
+          }
         };
 
         const offer = await pc.createOffer();
@@ -1293,14 +1598,7 @@ export const P2PTransferSection: React.FC = () => {
         triggerFallback();
       }
     },
-    [
-      cleanupPeerConnection,
-      deviceId,
-      sendToTarget,
-      streamFilesOverChannel,
-      streamFilesViaBroadcast,
-      streamFilesViaMqttRelay,
-    ]
+    [cleanupPeerConnection, deviceId, handleIncomingSenderProto, sendToTarget, streamFilesUnified]
   );
 
   const startPairingWithCode = useCallback(
@@ -1410,38 +1708,12 @@ export const P2PTransferSection: React.FC = () => {
   );
 
   const startSignalingAccept = useCallback(
-    (req: PendingIncomingRequest) => {
+    async (req: PendingIncomingRequest) => {
       if (
         cancelledTransfersRef.current.has(req.transferId) ||
         completedTransfersRef.current.has(req.transferId)
       ) {
         return;
-      }
-
-      if (!pcMapRef.current.has(req.transferId)) {
-        try {
-          const pc = new RTCPeerConnection(RTC_CONFIG);
-          pcMapRef.current.set(req.transferId, pc);
-
-          pc.onicecandidate = (e) => {
-            if (e.candidate) {
-              sendToTarget(req.fromId, {
-                type: 'rtc-ice',
-                transferId: req.transferId,
-                fromId: deviceId,
-                toId: req.fromId,
-                candidate: e.candidate.toJSON(),
-              });
-            }
-          };
-
-          pc.ondatachannel = (ev) => {
-            dcMapRef.current.set(req.transferId, ev.channel);
-            setupReceiverDataChannel(req.transferId, ev.channel, pc, req.totalSize);
-          };
-        } catch {
-          // WebRTC unavailable — relay/BroadcastChannel will still deliver
-        }
       }
 
       const sendAccept = () => {
@@ -1460,6 +1732,43 @@ export const P2PTransferSection: React.FC = () => {
           toId: req.fromId,
         });
       };
+
+      if (!pcMapRef.current.has(req.transferId)) {
+        try {
+          const rtcConfig = await loadRtcConfiguration();
+          if (
+            unmountedRef.current ||
+            cancelledTransfersRef.current.has(req.transferId) ||
+            completedTransfersRef.current.has(req.transferId) ||
+            activeTransportRef.current.has(req.transferId)
+          ) {
+            return;
+          }
+          if (!pcMapRef.current.has(req.transferId)) {
+            const pc = new RTCPeerConnection(rtcConfig);
+            pcMapRef.current.set(req.transferId, pc);
+
+            pc.onicecandidate = (e) => {
+              if (e.candidate) {
+                sendToTarget(req.fromId, {
+                  type: 'rtc-ice',
+                  transferId: req.transferId,
+                  fromId: deviceId,
+                  toId: req.fromId,
+                  candidate: e.candidate.toJSON(),
+                });
+              }
+            };
+
+            pc.ondatachannel = (ev) => {
+              dcMapRef.current.set(req.transferId, ev.channel);
+              setupReceiverDataChannel(req.transferId, ev.channel, pc, req.fromId);
+            };
+          }
+        } catch {
+          // WebRTC unavailable — relay/BroadcastChannel will still deliver
+        }
+      }
 
       clearAcceptRetries(req.transferId);
       sendAccept();
@@ -1488,12 +1797,12 @@ export const P2PTransferSection: React.FC = () => {
       acceptRetryTimersRef.current.clear();
       directAcceptFallbackRef.current.forEach((id) => window.clearTimeout(id));
       directAcceptFallbackRef.current.clear();
-      relayReceiversRef.current.forEach((entry) => {
+      receiverStateRef.current.forEach((entry) => {
         if (entry.ackTimer !== null) window.clearTimeout(entry.ackTimer);
       });
-      relayReceiversRef.current.clear();
-      relaySenderStateRef.current.forEach((st) => notifyRelayWaiters(st));
-      relaySenderStateRef.current.clear();
+      receiverStateRef.current.clear();
+      senderAckStateRef.current.forEach((st) => notifySenderWaiters(st));
+      senderAckStateRef.current.clear();
       Array.from(pcMapRef.current.keys()).forEach((id) => cleanupPeerConnection(id));
     };
   }, [cleanupPeerConnection]);
@@ -1577,17 +1886,16 @@ export const P2PTransferSection: React.FC = () => {
         if (msg.kind === 'direct-transfer-cancel') {
           clearAcceptRetries(msg.transferId);
           clearDirectFallback(msg.transferId);
-          clearRelayReceiver(msg.transferId);
+          clearUnifiedReceiver(msg.transferId);
           cancelledTransfersRef.current.add(msg.transferId);
-          const st = relaySenderStateRef.current.get(msg.transferId);
-          if (st) notifyRelayWaiters(st);
+          const st = senderAckStateRef.current.get(msg.transferId);
+          if (st) notifySenderWaiters(st);
           setIncomingRequest((curr) =>
             curr?.transferId === msg.transferId ? null : curr
           );
           updateTransfer(msg.transferId, (t) =>
             t.status === 'completed' ? t : { ...t, status: 'cancelled' }
           );
-          assemblersRef.current.delete(msg.transferId);
           cleanupPeerConnection(msg.transferId);
           return;
         }
@@ -1597,67 +1905,30 @@ export const P2PTransferSection: React.FC = () => {
           if (activeTransportRef.current.has(msg.transferId)) return;
           const files = pendingSendFilesRef.current.get(msg.transferId);
           if (files) {
-            void streamFilesViaDirectClient(msg.transferId, fromDeviceId, files);
+            void streamFilesUnified(msg.transferId, fromDeviceId, files, 'direct');
           }
           return;
         }
 
-        if (msg.kind === 'direct-control-frame') {
+        if (msg.kind === 'direct-file-proto') {
+          const { proto } = msg;
           if (
-            cancelledTransfersRef.current.has(msg.transferId) ||
-            completedTransfersRef.current.has(msg.transferId)
+            proto.type === 'file-ack' ||
+            proto.type === 'transfer-resume' ||
+            proto.type === 'transfer-ack' ||
+            proto.type === 'transfer-error'
           ) {
-            return;
-          }
-          const cur = activeTransportRef.current.get(msg.transferId);
-          if (cur && cur !== 'direct') return;
-          activeTransportRef.current.set(msg.transferId, 'direct');
-          clearDirectFallback(msg.transferId);
-          clearAcceptRetries(msg.transferId);
-          cleanupPeerConnection(msg.transferId, true);
-
-          let assembler = assemblersRef.current.get(msg.transferId);
-          if (!assembler) {
-            assembler = new IncomingFileAssembler(0);
-            assemblersRef.current.set(msg.transferId, assembler);
-          }
-          try {
-            const frame = JSON.parse(msg.frame) as ControlFrame;
-            const allDone = assembler.handleControlFrame(frame);
-            if (allDone) {
-              completedTransfersRef.current.add(msg.transferId);
-              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
-                name: f.name,
-                size: f.size,
-                type: f.type,
-                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
-              }));
-              updateTransfer(msg.transferId, (t) => ({
-                ...t,
-                status: 'completed',
-                bytesTransferred: t.totalSize,
-                routeLabel: 'Прямой канал',
-                receivedFiles: results,
-              }));
-              assemblersRef.current.delete(msg.transferId);
-            }
-          } catch {
-            // Ignore
+            handleIncomingSenderProto(msg.transferId, proto);
+          } else {
+            handleIncomingReceiverProto(msg.transferId, fromDeviceId, 'direct', proto);
           }
         }
       },
-      onBinary: (_fromDeviceId, transferId, data) => {
-        if (activeTransportRef.current.get(transferId) !== 'direct') return;
-        const assembler = assemblersRef.current.get(transferId);
-        if (assembler) {
-          const bytes = assembler.pushBinaryChunk(data);
-          updateTransfer(transferId, (t) => ({
-            ...t,
-            status: 'transferring',
-            routeLabel: 'Прямой канал',
-            bytesTransferred: bytes,
-          }));
-        }
+      onBinary: () => {
+        // Legacy direct binary frames ignored — unified framing arrives on onRawBinary
+      },
+      onRawBinary: (fromDeviceId, data) => {
+        handleIncomingBinaryChunk(fromDeviceId, 'direct', data);
       },
     });
 
@@ -1683,12 +1954,15 @@ export const P2PTransferSection: React.FC = () => {
     clearAcceptRetries,
     clearDirectFallback,
     clearPendingPairing,
-    clearRelayReceiver,
     clearRequestRetries,
+    clearUnifiedReceiver,
     deviceId,
+    handleIncomingBinaryChunk,
+    handleIncomingReceiverProto,
+    handleIncomingSenderProto,
     platform,
     registerIncomingRequest,
-    streamFilesViaDirectClient,
+    streamFilesUnified,
     updateTransfer,
   ]);
 
@@ -1863,10 +2137,10 @@ export const P2PTransferSection: React.FC = () => {
           clearRequestRetries(msg.transferId);
           clearAcceptRetries(msg.transferId);
           clearDirectFallback(msg.transferId);
-          clearRelayReceiver(msg.transferId);
+          clearUnifiedReceiver(msg.transferId);
           cancelledTransfersRef.current.add(msg.transferId);
-          const st = relaySenderStateRef.current.get(msg.transferId);
-          if (st) notifyRelayWaiters(st);
+          const st = senderAckStateRef.current.get(msg.transferId);
+          if (st) notifySenderWaiters(st);
           setIncomingRequest((curr) =>
             curr?.transferId === msg.transferId ? null : curr
           );
@@ -1954,261 +2228,34 @@ export const P2PTransferSection: React.FC = () => {
           return;
         }
 
-        if (msg.type === 'bc-frame') {
-          if (
-            cancelledTransfersRef.current.has(msg.transferId) ||
-            completedTransfersRef.current.has(msg.transferId)
-          ) {
-            return;
-          }
-          activeTransportRef.current.set(msg.transferId, 'bc');
-          clearAcceptRetries(msg.transferId);
-          clearDirectFallback(msg.transferId);
-          cleanupPeerConnection(msg.transferId, true);
-
-          const routeLabel = 'Локальный канал (браузер)';
-          let assembler = assemblersRef.current.get(msg.transferId);
-          if (!assembler) {
-            assembler = new IncomingFileAssembler(0);
-            assemblersRef.current.set(msg.transferId, assembler);
-          }
-          updateTransfer(msg.transferId, (t) =>
-            t.status === 'connecting'
-              ? { ...t, status: 'transferring', routeLabel }
-              : t
-          );
-          try {
-            const frame = JSON.parse(msg.frame) as ControlFrame;
-            const allDone = assembler.handleControlFrame(frame);
-            if (allDone) {
-              completedTransfersRef.current.add(msg.transferId);
-              const results: ReceivedFileResult[] = assembler.completedFiles.map((f) => ({
-                name: f.name,
-                size: f.size,
-                type: f.type,
-                url: URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.type })),
-              }));
-              updateTransfer(msg.transferId, (t) => ({
-                ...t,
-                status: 'completed',
-                bytesTransferred: t.totalSize,
-                routeLabel,
-                receivedFiles: results,
-              }));
-              assemblersRef.current.delete(msg.transferId);
-            }
-          } catch {
-            // Ignore
-          }
-          return;
-        }
-
         if (msg.type === 'bc-chunk') {
-          if (activeTransportRef.current.get(msg.transferId) !== 'bc') return;
-          const assembler = assemblersRef.current.get(msg.transferId);
-          if (assembler) {
-            const bytes = assembler.pushBinaryChunk(msg.data);
-            updateTransfer(msg.transferId, (t) => ({
-              ...t,
-              status: 'transferring',
-              bytesTransferred: bytes,
-            }));
-          }
+          handleIncomingBinaryChunk(msg.fromId, 'bc', msg.data);
           return;
         }
 
-        if (msg.type === 'ws-start') {
+        if (msg.type === 'file-proto') {
           if (msg.fromShortCode) {
             peerShortCodeMapRef.current.set(msg.fromId, msg.fromShortCode);
           }
-          if (cancelledTransfersRef.current.has(msg.transferId)) return;
-          if (completedRelayIdsRef.current.has(msg.transferId)) {
-            sendRelayAck(msg.transferId, msg.fromId, msg.totalChunks, [], true, clusterId);
-            return;
-          }
-          if (completedTransfersRef.current.has(msg.transferId)) return;
-
-          // Switch cleanly to relay and close any unused RTCPeerConnection
-          activeTransportRef.current.set(msg.transferId, 'relay');
-          clearAcceptRetries(msg.transferId);
-          clearDirectFallback(msg.transferId);
-          cleanupPeerConnection(msg.transferId);
-
-          let entry = relayReceiversRef.current.get(msg.transferId);
-          if (!entry) {
-            entry = {
-              receiver: new IndexedChunkReceiver(msg.totalChunks, msg.files),
-              newSinceAck: 0,
-              startTs: Date.now(),
-              highestSeq: 0,
-              ackTimer: null,
-              fromId: msg.fromId,
-              lastClusterId: clusterId,
-            };
-            relayReceiversRef.current.set(msg.transferId, entry);
-            updateTransfer(msg.transferId, (t) => ({
-              ...t,
-              status: 'transferring',
-              routeLabel: 'Релейный канал',
-              bytesTransferred: 0,
-            }));
-          } else if (clusterId) {
-            entry.lastClusterId = clusterId;
-          }
-
-          if (entry.receiver.isComplete()) {
-            finalizeRelayReceive(msg.transferId, entry);
+          const { proto } = msg;
+          if (
+            proto.type === 'file-ack' ||
+            proto.type === 'transfer-resume' ||
+            proto.type === 'transfer-ack' ||
+            proto.type === 'transfer-error'
+          ) {
+            handleIncomingSenderProto(msg.transferId, proto, clusterId);
           } else {
-            sendRelayAck(
+            const protoTransport: ActiveTransport =
+              source === 'local-tab' ? 'bc' : 'relay';
+            handleIncomingReceiverProto(
               msg.transferId,
               msg.fromId,
-              entry.receiver.receivedCount,
-              entry.receiver.getMissing(entry.highestSeq).slice(0, 64),
-              false,
-              entry.lastClusterId
+              protoTransport,
+              proto,
+              clusterId
             );
           }
-          return;
-        }
-
-        if (msg.type === 'ws-chunk') {
-          if (cancelledTransfersRef.current.has(msg.transferId)) return;
-          const entry = relayReceiversRef.current.get(msg.transferId);
-          if (!entry) {
-            if (completedRelayIdsRef.current.has(msg.transferId)) {
-              sendRelayAck(msg.transferId, msg.fromId, msg.seq + 1, [], true, clusterId);
-            }
-            return;
-          }
-          if (clusterId) entry.lastClusterId = clusterId;
-
-          let rawBuf: ArrayBuffer;
-          try {
-            rawBuf = base64ToArrayBuffer(msg.dataB64);
-          } catch {
-            return;
-          }
-
-          const added = entry.receiver.addChunk(msg.seq, new Uint8Array(rawBuf));
-          if (msg.seq + 1 > entry.highestSeq) {
-            entry.highestSeq = msg.seq + 1;
-          }
-
-          if (entry.receiver.isComplete()) {
-            finalizeRelayReceive(msg.transferId, entry);
-            return;
-          }
-
-          if (added) {
-            entry.newSinceAck++;
-            const received = Math.min(entry.receiver.expectedTotalBytes, entry.receiver.bytesReceived);
-            const dt = Math.max(0.05, (Date.now() - entry.startTs) / 1000);
-            updateTransfer(msg.transferId, (t) =>
-              t.status === 'transferring' || t.status === 'connecting'
-                ? {
-                    ...t,
-                    status: 'transferring',
-                    routeLabel: 'Релейный канал',
-                    bytesTransferred: received,
-                    speedBps: received / dt,
-                  }
-                : t
-            );
-
-            if (entry.newSinceAck >= 4) {
-              entry.newSinceAck = 0;
-              if (entry.ackTimer !== null) {
-                window.clearTimeout(entry.ackTimer);
-                entry.ackTimer = null;
-              }
-              sendRelayAck(
-                msg.transferId,
-                entry.fromId,
-                entry.receiver.receivedCount,
-                entry.receiver.getMissing(entry.highestSeq).slice(0, 64),
-                false,
-                entry.lastClusterId
-              );
-            } else if (entry.ackTimer === null) {
-              entry.ackTimer = window.setTimeout(() => {
-                entry.ackTimer = null;
-                if (relayReceiversRef.current.get(msg.transferId) !== entry) return;
-                entry.newSinceAck = 0;
-                sendRelayAck(
-                  msg.transferId,
-                  entry.fromId,
-                  entry.receiver.receivedCount,
-                  entry.receiver.getMissing(entry.highestSeq).slice(0, 64),
-                  false,
-                  entry.lastClusterId
-                );
-              }, 450);
-            }
-          } else if (entry.ackTimer === null) {
-            // Duplicate chunk indicates sender likely missed our previous ACK
-            entry.ackTimer = window.setTimeout(() => {
-              entry.ackTimer = null;
-              if (relayReceiversRef.current.get(msg.transferId) !== entry) return;
-              sendRelayAck(
-                msg.transferId,
-                entry.fromId,
-                entry.receiver.receivedCount,
-                entry.receiver.getMissing(entry.highestSeq).slice(0, 64),
-                false,
-                entry.lastClusterId
-              );
-            }, 250);
-          }
-          return;
-        }
-
-        if (msg.type === 'ws-end') {
-          if (cancelledTransfersRef.current.has(msg.transferId)) return;
-          if (completedRelayIdsRef.current.has(msg.transferId)) {
-            sendRelayAck(msg.transferId, msg.fromId, msg.totalChunks, [], true, clusterId);
-            return;
-          }
-          const entry = relayReceiversRef.current.get(msg.transferId);
-          if (!entry) return;
-          if (clusterId) entry.lastClusterId = clusterId;
-          if (entry.receiver.isComplete()) {
-            finalizeRelayReceive(msg.transferId, entry);
-          } else {
-            if (entry.ackTimer !== null) {
-              window.clearTimeout(entry.ackTimer);
-              entry.ackTimer = null;
-            }
-            entry.newSinceAck = 0;
-            sendRelayAck(
-              msg.transferId,
-              entry.fromId,
-              entry.receiver.receivedCount,
-              entry.receiver.getMissing(msg.totalChunks).slice(0, 64),
-              false,
-              entry.lastClusterId
-            );
-          }
-          return;
-        }
-
-        if (msg.type === 'ws-ack') {
-          const state = relaySenderStateRef.current.get(msg.transferId);
-          if (!state) return;
-          if (msg.receivedCount >= state.receivedCount) {
-            state.receivedCount = msg.receivedCount;
-            state.missing = Array.isArray(msg.missing) ? msg.missing : [];
-          }
-          if (msg.done) {
-            state.ackedDone = true;
-            state.missing = [];
-          }
-          if (msg.clusterId) {
-            state.clusterId = msg.clusterId;
-          } else if (clusterId && !state.clusterId) {
-            state.clusterId = clusterId;
-          }
-          state.ackSeq++;
-          notifyRelayWaiters(state);
         }
       },
     });
@@ -2247,17 +2294,85 @@ export const P2PTransferSection: React.FC = () => {
     clearAcceptRetries,
     clearDirectFallback,
     clearPendingPairing,
-    clearRelayReceiver,
     clearRequestRetries,
+    clearUnifiedReceiver,
     deviceId,
-    finalizeRelayReceive,
+    handleIncomingBinaryChunk,
+    handleIncomingReceiverProto,
+    handleIncomingSenderProto,
     platform,
     registerIncomingRequest,
-    sendRelayAck,
     sendToTarget,
     startSenderWebRTC,
     updateTransfer,
   ]);
+
+  // Poll real network diagnostics for the active peer / transfer / MQTT pool
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      if (unmountedRef.current) return;
+      const sigDiag = signalingRef.current?.getDiagnostics();
+      const peerId = selectedPeerIdRef.current;
+      const directStats = peerId
+        ? await directClientRef.current?.getConnectionStats(peerId)
+        : null;
+      const directReconnects = directClientRef.current?.getReconnectCount() ?? 0;
+
+      // Active WebRTC DataChannel (transfer-scoped)
+      let rtcStats: Awaited<ReturnType<typeof extractWebRtcStats>> | null = null;
+      let dcBuffered: number | null = null;
+      const firstPc = pcMapRef.current.values().next().value as RTCPeerConnection | undefined;
+      if (firstPc) {
+        rtcStats = await extractWebRtcStats(firstPc);
+      }
+      const firstDc = dcMapRef.current.values().next().value as RTCDataChannel | undefined;
+      if (firstDc) {
+        dcBuffered = firstDc.bufferedAmount;
+      }
+
+      const bestStats = rtcStats ?? directStats ?? null;
+      const td = diagTransferRef.current;
+
+      const transportLabel: NetworkDiagnostics['transport'] = td.transport
+        ? td.transport === 'rtc'
+          ? 'WebRTC'
+          : td.transport === 'direct'
+            ? 'PeerJS'
+            : td.transport === 'bc'
+              ? 'BroadcastChannel'
+              : 'MQTT'
+        : peerId && directClientRef.current?.hasDirectConnection(peerId)
+          ? 'PeerJS'
+          : sigDiag && sigDiag.connectedClusters.length > 0
+            ? 'MQTT'
+            : 'None';
+
+      const connectionType: NetworkDiagnostics['connectionType'] =
+        td.transport === 'bc'
+          ? 'Local'
+          : bestStats?.connectionType ?? 'N/A';
+
+      setDiagnostics({
+        transport: transportLabel,
+        connectionType,
+        iceState: firstPc?.iceConnectionState ?? bestStats?.iceState ?? 'N/A',
+        rttMs: bestStats?.rttMs ?? sigDiag?.rttMs ?? null,
+        avgRttMs: sigDiag?.avgRttMs ?? bestStats?.rttMs ?? null,
+        packetLossPct: bestStats?.packetLossPct ?? null,
+        skippedFrames: 0,
+        bufferedAmountBytes: dcBuffered,
+        reconnectCount: (sigDiag?.reconnectCount ?? 0) + directReconnects,
+        sendSpeedBps: td.sendSpeedBps,
+        recvSpeedBps: td.recvSpeedBps,
+        chunksSent: td.chunksSent,
+        chunksAcked: td.chunksAcked,
+        chunksTotal: td.chunksTotal,
+        transferStatus: td.status,
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Trigger 1-step auto-connect from QR / ?connect= link once either engine is ready (or offline local)
   useEffect(() => {
@@ -2380,11 +2495,11 @@ export const P2PTransferSection: React.FC = () => {
     clearRequestRetries(transferId);
     clearAcceptRetries(transferId);
     clearDirectFallback(transferId);
-    clearRelayReceiver(transferId);
+    clearUnifiedReceiver(transferId);
     cleanupPeerConnection(transferId);
     pendingSendFilesRef.current.delete(transferId);
-    const st = relaySenderStateRef.current.get(transferId);
-    if (st) notifyRelayWaiters(st);
+    const st = senderAckStateRef.current.get(transferId);
+    if (st) notifySenderWaiters(st);
 
     const target = transferTargetRef.current.get(transferId);
     if (target) {
@@ -2438,7 +2553,6 @@ export const P2PTransferSection: React.FC = () => {
       req.hasDirect && Boolean(directClientRef.current?.hasDirectConnection(req.fromId));
 
     if (canUseDirect) {
-      assemblersRef.current.set(req.transferId, new IncomingFileAssembler(req.totalSize));
       const sent = directClientRef.current!.sendMessage(req.fromId, {
         kind: 'direct-transfer-accept',
         transferId: req.transferId,
@@ -2892,6 +3006,9 @@ export const P2PTransferSection: React.FC = () => {
                           {pct}% · {formatSpeed(tr.speedBps)}
                         </span>
                       )}
+                      {tr.status === 'verifying' && (
+                        <span className="text-amber-400">Проверка целостности...</span>
+                      )}
                       {tr.status === 'completed' && (
                         <span className="text-emerald-400">Завершено (100%)</span>
                       )}
@@ -2907,20 +3024,27 @@ export const P2PTransferSection: React.FC = () => {
                     </div>
                   </div>
 
-                  {(tr.status === 'transferring' || tr.status === 'completed') && (
+                  {(tr.status === 'transferring' ||
+                    tr.status === 'verifying' ||
+                    tr.status === 'completed') && (
                     <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
                       <div
                         className={`h-full transition-all ${
-                          tr.status === 'completed' ? 'bg-emerald-500' : 'bg-[#4F7DF3]'
+                          tr.status === 'completed'
+                            ? 'bg-emerald-500'
+                            : tr.status === 'verifying'
+                              ? 'bg-amber-400'
+                              : 'bg-[#4F7DF3]'
                         }`}
-                        style={{ width: `${pct}%` }}
+                        style={{ width: `${tr.status === 'verifying' ? 100 : pct}%` }}
                       />
                     </div>
                   )}
 
                   {(tr.status === 'awaiting-confirmation' ||
                     tr.status === 'connecting' ||
-                    tr.status === 'transferring') &&
+                    tr.status === 'transferring' ||
+                    tr.status === 'verifying') &&
                     tr.direction === 'send' && (
                       <div className="mt-3 flex justify-end">
                         <button
@@ -2956,6 +3080,10 @@ export const P2PTransferSection: React.FC = () => {
           </div>
         </div>
       )}
+
+      <div className="mt-6 flex justify-end">
+        <NetworkDiagnosticsPanel diagnostics={diagnostics} showTransferFields />
+      </div>
     </section>
   );
 };

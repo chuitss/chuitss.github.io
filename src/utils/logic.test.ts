@@ -270,3 +270,276 @@ test('p2pProtocol: IndexedChunkReceiver handles out-of-order, duplicates, missin
   assert.equal(zeroOnly.isComplete(), true);
   assert.equal(zeroOnly.buildFileParts()[0].parts.length, 0);
 });
+
+import crypto from 'node:crypto';
+import {
+  normalizeWsUrl,
+  parseIceServersResponse,
+  resolveGameWsUrl,
+} from '../config/network';
+import { RollingRtt, SequenceGapTracker } from './diagnostics';
+import {
+  applySenderProtocolEvent,
+  buildOutgoingPlan,
+  computeRemainingChunkIndices,
+  createSenderTransferState,
+} from './fileTransferEngine';
+import {
+  decodeBinaryChunkFrame,
+  encodeBinaryChunkFrame,
+  MAX_TOTAL_TRANSFER_BYTES,
+  sanitizeFileName,
+  UnifiedFileReceiver,
+  validateTransferMetadata,
+} from './p2pProtocol';
+import { sha256Hex, Sha256Hasher } from './sha256';
+
+test('network config: resolveGameWsUrl handles custom domains, github.io, localhost, and explicit VITE_WS_URL', () => {
+  assert.equal(normalizeWsUrl('https://bad.example.com/ws'), null);
+  assert.equal(normalizeWsUrl('wss://relay.example.com/ws'), 'wss://relay.example.com/ws');
+
+  // Custom domain on GitHub Pages must NOT probe /ws
+  assert.equal(
+    resolveGameWsUrl({ hostname: 'chuitss.com', host: 'chuitss.com', protocol: 'https:' }),
+    null
+  );
+  // *.github.io must NOT probe /ws
+  assert.equal(
+    resolveGameWsUrl({ hostname: 'user.github.io', host: 'user.github.io', protocol: 'https:' }),
+    null
+  );
+  // Explicit VITE_WS_URL wins even on custom domain
+  assert.equal(
+    resolveGameWsUrl({
+      hostname: 'chuitss.com',
+      host: 'chuitss.com',
+      protocol: 'https:',
+      wsUrl: 'wss://ws.chuitss.com/ws',
+    }),
+    'wss://ws.chuitss.com/ws'
+  );
+  // Local dev server resolves to /ws
+  assert.equal(
+    resolveGameWsUrl({ hostname: 'localhost', host: 'localhost:3000', protocol: 'http:' }),
+    'ws://localhost:3000/ws'
+  );
+  assert.equal(
+    resolveGameWsUrl({ hostname: '192.168.1.42', host: '192.168.1.42:3000', protocol: 'http:' }),
+    'ws://192.168.1.42:3000/ws'
+  );
+});
+
+test('sha256: matches node:crypto digest for empty, short, and multi-block incremental input', () => {
+  const cases = [
+    new Uint8Array(0),
+    new TextEncoder().encode('hello chuits hub'),
+    (() => {
+      const b = new Uint8Array(150_000);
+      for (let i = 0; i < b.length; i++) b[i] = (i * 31 + 17) & 0xff;
+      return b;
+    })(),
+  ];
+
+  for (const data of cases) {
+    const expected = crypto.createHash('sha256').update(data).digest('hex');
+    assert.equal(sha256Hex(data), expected);
+
+    // Incremental feed in irregular slices
+    const inc = new Sha256Hasher();
+    for (let off = 0; off < data.length; off += 4099) {
+      inc.update(data.subarray(off, Math.min(data.length, off + 4099)));
+    }
+    assert.equal(inc.digestHex(), expected);
+  }
+});
+
+test('p2pProtocol: binary chunk framing roundtrip and metadata validation', () => {
+  const payload = new Uint8Array([1, 2, 3, 250, 255, 0, 42]);
+  const frame = encodeBinaryChunkFrame('tr-abc-123', 2, 17, payload);
+  const decoded = decodeBinaryChunkFrame(frame);
+  assert.ok(decoded);
+  assert.equal(decoded.transferId, 'tr-abc-123');
+  assert.equal(decoded.fileIndex, 2);
+  assert.equal(decoded.chunkIndex, 17);
+  assert.deepEqual(Array.from(decoded.payload), Array.from(payload));
+
+  // Corrupted magic byte rejected
+  const corrupt = new Uint8Array(frame.slice(0));
+  corrupt[0] = 0x00;
+  assert.equal(decodeBinaryChunkFrame(corrupt.buffer), null);
+
+  // Path traversal sanitized (no slashes, no '..')
+  assert.equal(sanitizeFileName('../../etc/passwd'), '._._etc_passwd');
+  assert.equal(sanitizeFileName(''), 'file');
+
+  // Metadata validation
+  assert.equal(validateTransferMetadata([], 0).ok, false);
+  assert.equal(
+    validateTransferMetadata([{ name: 'a.bin', size: 10, type: 'application/octet-stream' }], 10).ok,
+    true
+  );
+  assert.equal(
+    validateTransferMetadata([{ name: 'big.bin', size: MAX_TOTAL_TRANSFER_BYTES + 1, type: 'application/octet-stream' }], MAX_TOTAL_TRANSFER_BYTES + 1).ok,
+    false
+  );
+});
+
+test('UnifiedFileReceiver: verifies multi-file + 0-byte, out-of-order, dupes, and rejects bad SHA-256 / incomplete', () => {
+  const file0 = new Uint8Array(2500);
+  for (let i = 0; i < file0.length; i++) file0[i] = (i * 19 + 5) & 0xff;
+  const hash0 = sha256Hex(file0);
+  const hashEmpty = sha256Hex(new Uint8Array(0));
+
+  const plan = buildOutgoingPlan(
+    [
+      { name: 'photo.bin', size: file0.length, type: 'application/octet-stream' },
+      { name: 'empty.txt', size: 0, type: 'text/plain' },
+    ],
+    1024
+  );
+  assert.equal(plan.descriptors[0].totalChunks, 3);
+  assert.equal(plan.descriptors[1].totalChunks, 0);
+
+  const rx = new UnifiedFileReceiver('tr-1', plan.descriptors);
+  // Incomplete fails verification
+  assert.equal(rx.verifyFile(0).ok, false);
+  assert.equal(rx.verifyAllAndBuild().ok, false);
+
+  const c0 = file0.subarray(0, 1024);
+  const c1 = file0.subarray(1024, 2048);
+  const c2 = file0.subarray(2048, 2500);
+
+  // Out-of-order + duplicate + out-of-bounds
+  assert.equal(rx.addChunk(0, 2, c2), true);
+  assert.equal(rx.addChunk(0, 0, c0), true);
+  assert.equal(rx.addChunk(0, 2, c2), false);
+  assert.equal(rx.addChunk(0, 5, c0), false);
+  assert.deepEqual(rx.getFileMissing(0), [1]);
+
+  assert.equal(rx.addChunk(0, 1, c1), true);
+  assert.equal(rx.isFileComplete(0), true);
+  assert.equal(rx.isFileComplete(1), true);
+
+  // Wrong SHA-256 rejected
+  rx.setExpectedFileSha256(0, '0'.repeat(64));
+  assert.equal(rx.verifyFile(0).ok, false);
+  assert.equal(rx.verifyAllAndBuild().ok, false);
+
+  // Correct SHA-256 passes
+  rx.setExpectedFileSha256(0, hash0);
+  rx.setExpectedFileSha256(1, hashEmpty);
+  const verified = rx.verifyAllAndBuild();
+  assert.equal(verified.ok, true);
+  assert.equal(verified.verifiedBytes, 2500);
+  assert.equal(verified.files.length, 2);
+});
+
+test('fileTransferEngine: sender never completes without receiver transfer-ack and supports resume', () => {
+  let state = createSenderTransferState('tr-9', 4);
+  state = applySenderProtocolEvent(state, { kind: 'chunk-sent', sentChunks: 4 });
+  state = applySenderProtocolEvent(state, { kind: 'all-chunks-sent' });
+  assert.equal(state.status, 'verifying');
+  assert.equal(state.receivedTransferAck, false);
+
+  // Receiver rejects corrupted transfer
+  const failed = applySenderProtocolEvent(state, {
+    kind: 'protocol',
+    msg: {
+      type: 'transfer-ack',
+      transferId: 'tr-9',
+      ok: false,
+      verifiedBytes: 0,
+      files: [{ fileIndex: 0, ok: false, size: 0, sha256: '' }],
+      error: 'SHA-256 mismatch',
+    },
+  });
+  assert.equal(failed.status, 'error');
+
+  // Receiver confirms valid transfer
+  const completed = applySenderProtocolEvent(state, {
+    kind: 'protocol',
+    msg: {
+      type: 'transfer-ack',
+      transferId: 'tr-9',
+      ok: true,
+      verifiedBytes: 4096,
+      files: [{ fileIndex: 0, ok: true, size: 4096, sha256: 'a'.repeat(64) }],
+    },
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.verifiedBytes, 4096);
+
+  // Resume skips already acked chunks and honors missing list
+  const remaining = computeRemainingChunkIndices(5, new Set([0, 2]), {
+    fileIndex: 0,
+    receivedCount: 2,
+    missing: [1, 3, 4],
+    complete: false,
+  });
+  assert.deepEqual(remaining, [1, 3, 4]);
+  assert.deepEqual(
+    computeRemainingChunkIndices(5, new Set(), {
+      fileIndex: 0,
+      receivedCount: 5,
+      missing: [],
+      complete: true,
+    }),
+    []
+  );
+});
+
+test('diagnostics: RollingRtt and SequenceGapTracker track RTT, stale frames, and gaps', () => {
+  const rtt = new RollingRtt(3);
+  rtt.add(20);
+  rtt.add(40);
+  rtt.add(60);
+  assert.equal(rtt.getLast(), 60);
+  assert.equal(rtt.getAverage(), 40);
+  rtt.add(100); // evicts 20 -> [40, 60, 100]
+  assert.equal(rtt.getAverage(), 67);
+
+  const tracker = new SequenceGapTracker();
+  assert.deepEqual(tracker.record(10, 1000), { accept: true, gap: 0 });
+  assert.deepEqual(tracker.record(9, 950, 1000), { accept: false, gap: 0 }); // stale seq
+  assert.deepEqual(tracker.record(13, 1300, 1000), { accept: true, gap: 2 }); // skipped 11, 12
+  assert.equal(tracker.getSkipped(), 2);
+  assert.equal(tracker.getStale(), 1);
+});
+
+test('network config: parseIceServersResponse handles Metered bare array, Cloudflare object, and filters port 53', () => {
+  // Metered Open Relay bare array format
+  const metered = parseIceServersResponse([
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    { urls: 'turn:global.relay.metered.ca:443?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'http://invalid.example.com' },
+  ]);
+  assert.equal(metered.servers.length, 2);
+  assert.equal(metered.ttlSeconds, 300);
+
+  // Cloudflare Realtime object format with port 53 entries to strip
+  const cf = parseIceServersResponse({
+    ttl: 600,
+    iceServers: [
+      { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:53'] },
+      {
+        urls: [
+          'turn:turn.cloudflare.com:3478?transport=udp',
+          'turn:turn.cloudflare.com:53?transport=udp',
+          'turns:turn.cloudflare.com:443?transport=tcp',
+        ],
+        username: 'cf-user',
+        credential: 'cf-cred',
+      },
+    ],
+  });
+  assert.equal(cf.ttlSeconds, 600);
+  assert.equal(cf.servers.length, 2);
+  assert.deepEqual(cf.servers[0].urls, ['stun:stun.cloudflare.com:3478']);
+  assert.deepEqual(cf.servers[1].urls, [
+    'turn:turn.cloudflare.com:3478?transport=udp',
+    'turns:turn.cloudflare.com:443?transport=tcp',
+  ]);
+
+  // Empty / invalid response falls back safely
+  assert.deepEqual(parseIceServersResponse(null), { servers: [], ttlSeconds: 300 });
+});

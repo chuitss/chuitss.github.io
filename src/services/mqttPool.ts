@@ -6,9 +6,29 @@ import {
   encodeSubscribe,
   encodeUnsubscribe,
 } from '../utils/mqttLite';
+import { RollingRtt } from '../utils/diagnostics';
 
 export type MqttClusterId = 'hivemq' | 'emqx';
 export type MqttPoolStatus = 'connecting' | 'connected' | 'offline';
+
+export interface MqttClusterDiagnostics {
+  id: MqttClusterId;
+  url: string;
+  connected: boolean;
+  rttMs: number | null;
+  avgRttMs: number | null;
+  reconnectCount: number;
+  lastError: string | null;
+}
+
+export interface MqttPoolDiagnostics {
+  connectedClusters: MqttClusterId[];
+  bestCluster: MqttClusterId | null;
+  rttMs: number | null;
+  avgRttMs: number | null;
+  reconnectCount: number;
+  clusters: MqttClusterDiagnostics[];
+}
 
 interface ClusterConfig {
   id: MqttClusterId;
@@ -36,7 +56,7 @@ const CLUSTER_CONFIGS: ClusterConfig[] = [
 ];
 
 const RECONNECT_BACKOFF_MS = [1500, 3000, 6000, 10000];
-const CONNECT_TIMEOUT_MS = 6000;
+const CONNECT_TIMEOUT_MS = 9000;
 const PING_INTERVAL_MS = 20000;
 const PONG_TIMEOUT_MS = 8000;
 const WAKE_PONG_TIMEOUT_MS = 5000;
@@ -55,6 +75,11 @@ interface ClusterSlot {
   reconnectTimer: number | null;
   pendingSubs: Map<number, string>;
   confirmedTopics: Set<string>;
+  pingSentAt: number | null;
+  rttTracker: RollingRtt;
+  reconnectCount: number;
+  everConnected: boolean;
+  lastError: string | null;
 }
 
 export interface MqttClusterPoolOptions {
@@ -103,6 +128,11 @@ export class MqttClusterPool {
       reconnectTimer: null,
       pendingSubs: new Map(),
       confirmedTopics: new Set(),
+      pingSentAt: null,
+      rttTracker: new RollingRtt(16),
+      reconnectCount: 0,
+      everConnected: false,
+      lastError: null,
     }));
 
     this.handleWakeBound = () => {
@@ -154,6 +184,7 @@ export class MqttClusterPool {
       window.clearTimeout(slot.pongTimer);
       slot.pongTimer = null;
     }
+    slot.pingSentAt = null;
   }
 
   private sendPing(slot: ClusterSlot, timeoutMs: number): void {
@@ -161,9 +192,12 @@ export class MqttClusterPool {
     if (!ws || ws.readyState !== WebSocket.OPEN || !slot.connAcked) return;
     if (slot.pongTimer !== null) return;
     try {
+      slot.pingSentAt = Date.now();
       ws.send(encodePingreq());
       slot.pongTimer = window.setTimeout(() => {
         slot.pongTimer = null;
+        slot.pingSentAt = null;
+        slot.lastError = 'PINGRESP timeout';
         if (slot.ws === ws && ws.readyState !== WebSocket.CLOSED) {
           try {
             ws.close();
@@ -173,6 +207,8 @@ export class MqttClusterPool {
         }
       }, timeoutMs);
     } catch {
+      slot.pingSentAt = null;
+      slot.lastError = 'PINGREQ send failed';
       try {
         ws.close();
       } catch {
@@ -258,6 +294,7 @@ export class MqttClusterPool {
     slot.connectTimer = window.setTimeout(() => {
       slot.connectTimer = null;
       if (slot.ws === ws && !slot.connAcked && ws.readyState !== WebSocket.CLOSED) {
+        slot.lastError = 'Connect timeout';
         try {
           ws.close();
         } catch {
@@ -293,8 +330,6 @@ export class MqttClusterPool {
       if (this.closed || slot.ws !== ws) return;
       if (!(ev.data instanceof ArrayBuffer)) return;
 
-      this.clearPongTimer(slot);
-
       const incoming = new Uint8Array(ev.data);
       const merged = new Uint8Array(new ArrayBuffer(slot.buffer.length + incoming.length));
       merged.set(slot.buffer, 0);
@@ -311,6 +346,7 @@ export class MqttClusterPool {
             slot.connectTimer = null;
           }
           if (pkt.returnCode !== 0) {
+            slot.lastError = `CONNACK ${pkt.returnCode}`;
             try {
               ws.close();
             } catch {
@@ -318,11 +354,18 @@ export class MqttClusterPool {
             }
             return;
           }
+          if (slot.everConnected) {
+            slot.reconnectCount += 1;
+          }
+          slot.everConnected = true;
           slot.connAcked = true;
           slot.backoffStep = 0;
+          slot.lastError = null;
           for (const topic of this.topics) {
             this.sendSubscribeOnSlot(slot, topic);
           }
+          // Send one immediate keepalive ping to measure initial RTT cleanly
+          this.sendPing(slot, PONG_TIMEOUT_MS);
           if (slot.pingTimer !== null) window.clearInterval(slot.pingTimer);
           slot.pingTimer = window.setInterval(() => {
             this.sendPing(slot, PONG_TIMEOUT_MS);
@@ -339,6 +382,9 @@ export class MqttClusterPool {
             this.emitStatus();
           }
         } else if (pkt.type === 'PINGRESP') {
+          if (slot.pingSentAt !== null) {
+            slot.rttTracker.add(Date.now() - slot.pingSentAt);
+          }
           this.clearPongTimer(slot);
         } else if (pkt.type === 'PUBLISH') {
           this.onMessage(pkt.topic, pkt.payload, slot.id);
@@ -347,19 +393,30 @@ export class MqttClusterPool {
     };
 
     ws.onerror = () => {
+      slot.lastError = 'WebSocket error';
       // onclose handles cleanup and failover
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (slot.ws !== ws) return;
       const wasConnected = slot.connAcked;
       slot.ws = null;
       slot.connAcked = false;
+      slot.pingSentAt = null;
       slot.pendingSubs.clear();
       slot.confirmedTopics.clear();
       this.clearSlotTimers(slot);
-      if (!wasConnected) {
+      if (wasConnected) {
+        // Prefer primary (usually lower-RTT) mirror again instead of staying stuck on a fallback mirror
+        slot.urlIndex = 0;
+        if (ev && ev.code && ev.code !== 1000 && !slot.lastError) {
+          slot.lastError = `Close ${ev.code}`;
+        }
+      } else {
         slot.urlIndex = (slot.urlIndex + 1) % slot.urls.length;
+        if (!slot.lastError) {
+          slot.lastError = ev && ev.code ? `Close ${ev.code}` : 'Closed before CONNACK';
+        }
       }
       this.emitStatus();
       if (!this.closed) {
@@ -441,7 +498,39 @@ export class MqttClusterPool {
   }
 
   public getConnectedClusters(): MqttClusterId[] {
-    return this.slots.filter((s) => s.connAcked).map((s) => s.id);
+    return this.slots
+      .filter((s) => s.connAcked)
+      .sort((a, b) => {
+        const ra = a.rttTracker.getAverage();
+        const rb = b.rttTracker.getAverage();
+        if (ra !== null && rb !== null) return ra - rb;
+        if (ra !== null) return -1;
+        if (rb !== null) return 1;
+        return 0;
+      })
+      .map((s) => s.id);
+  }
+
+  public getDiagnostics(): MqttPoolDiagnostics {
+    const clusters: MqttClusterDiagnostics[] = this.slots.map((s) => ({
+      id: s.id,
+      url: s.urls[s.urlIndex % s.urls.length],
+      connected: s.connAcked,
+      rttMs: s.rttTracker.getLast(),
+      avgRttMs: s.rttTracker.getAverage(),
+      reconnectCount: s.reconnectCount,
+      lastError: s.lastError,
+    }));
+    const ordered = this.getConnectedClusters();
+    const bestSlot = ordered.length > 0 ? this.slots.find((s) => s.id === ordered[0]) : undefined;
+    return {
+      connectedClusters: ordered,
+      bestCluster: ordered[0] ?? null,
+      rttMs: bestSlot?.rttTracker.getLast() ?? null,
+      avgRttMs: bestSlot?.rttTracker.getAverage() ?? null,
+      reconnectCount: this.slots.reduce((acc, s) => acc + s.reconnectCount, 0),
+      clusters,
+    };
   }
 
   public isTopicReady(topic: string): boolean {

@@ -1,5 +1,5 @@
-import { FileDescriptor, PeerDevice } from '../utils/p2pProtocol';
-import { MqttClusterId, MqttClusterPool } from './mqttPool';
+import { FileDescriptor, FileProtocolMessage, PeerDevice } from '../utils/p2pProtocol';
+import { MqttClusterId, MqttClusterPool, MqttPoolDiagnostics } from './mqttPool';
 
 export type SignalPayload =
   | {
@@ -138,6 +138,15 @@ export type SignalPayload =
       receivedCount: number;
       missing: number[];
       done: boolean;
+      clusterId?: MqttClusterId;
+    }
+  | {
+      type: 'file-proto';
+      transferId: string;
+      fromId: string;
+      fromShortCode?: string;
+      toId: string;
+      proto: FileProtocolMessage;
       clusterId?: MqttClusterId;
     };
 
@@ -370,7 +379,7 @@ export class P2PSignalingClient {
   }
 
   public getPreferredCluster(peerId: string): MqttClusterId | undefined {
-    const connected = this.pool.getConnectedClusters(); // Ordered: hivemq, then emqx
+    const connected = this.pool.getConnectedClusters(); // Sorted by lowest avg RTT
     if (connected.length === 0) return undefined;
     const peerSet = this.peerClusters.get(peerId);
     if (peerSet) {
@@ -379,6 +388,10 @@ export class P2PSignalingClient {
       }
     }
     return connected[0];
+  }
+
+  public getDiagnostics(): MqttPoolDiagnostics {
+    return this.pool.getDiagnostics();
   }
 
   public updateDeviceName(newName: string): void {

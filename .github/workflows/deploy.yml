@@ -32,6 +32,12 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build
+        env:
+          VITE_WS_URL: ${{ secrets.VITE_WS_URL }}
+          VITE_TURN_CREDENTIAL_URL: ${{ secrets.VITE_TURN_CREDENTIAL_URL }}
+          VITE_TURN_URLS: ${{ secrets.VITE_TURN_URLS }}
+          VITE_TURN_USERNAME: ${{ secrets.VITE_TURN_USERNAME }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
         run: npm run build
 
       - name: Setup Pages

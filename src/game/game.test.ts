@@ -370,3 +370,42 @@ test('standard and minigun bullets stay faster than tanks and expire within boun
   }
   assert.equal(state.projectiles.length, 0);
 });
+
+import {
+  canSendNonCriticalSnapshot,
+  clampTargetScore,
+  expireStaleInputs,
+  INPUT_TIMEOUT_MS,
+  sanitizeMapSize,
+  sanitizePlayerName,
+  sanitizeRoomCodeInput,
+} from './netHelpers';
+
+test('netHelpers: expires stale inputs, clamps settings, and checks send buffer guard', () => {
+  const inputs = {
+    0: { forward: true, backward: false, left: true, right: false, fireHeld: true, fireJustPressed: false },
+    1: { forward: true, backward: false, left: false, right: false, fireHeld: false, fireJustPressed: false },
+  };
+  const lastMs = {
+    0: 1000,
+    1: 1000 + INPUT_TIMEOUT_MS - 100,
+  };
+  const expired = expireStaleInputs(inputs, lastMs, 1000 + INPUT_TIMEOUT_MS + 50);
+  assert.deepEqual(expired, [0]);
+  assert.equal(inputs[0].forward, false);
+  assert.equal(inputs[0].left, false);
+  assert.equal(inputs[0].fireHeld, false);
+  assert.equal(inputs[1].forward, true);
+
+  assert.equal(clampTargetScore(0), 1);
+  assert.equal(clampTargetScore(999), 25);
+  assert.equal(clampTargetScore(NaN), 5);
+  assert.equal(sanitizeMapSize('large'), 'large');
+  assert.equal(sanitizeMapSize('huge'), 'medium');
+  assert.equal(sanitizePlayerName('  Игрок\u00001  ', 'Гость'), 'Игрок1');
+  assert.equal(sanitizePlayerName('   ', 'Гость'), 'Гость');
+  assert.equal(sanitizeRoomCodeInput('ab-12!cd'), 'AB12CD');
+
+  assert.equal(canSendNonCriticalSnapshot(1024), true);
+  assert.equal(canSendNonCriticalSnapshot(64 * 1024 + 1), false);
+});

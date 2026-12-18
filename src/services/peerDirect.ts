@@ -1,5 +1,7 @@
 import Peer, { DataConnection } from 'peerjs';
-import { FileDescriptor } from '../utils/p2pProtocol';
+import { FileDescriptor, FileProtocolMessage } from '../utils/p2pProtocol';
+import { loadIceServers } from '../config/network';
+import { extractWebRtcStats, WebRtcStatsSnapshot } from '../utils/diagnostics';
 
 export type DirectChannelMessage =
   | {
@@ -39,18 +41,17 @@ export type DirectChannelMessage =
       kind: 'direct-control-frame';
       transferId: string;
       frame: string;
+    }
+  | {
+      kind: 'direct-file-proto';
+      transferId: string;
+      proto: FileProtocolMessage;
     };
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-];
-
 const RECONNECT_BACKOFF_MS = [3000, 6000, 12000, 20000];
-const CONNECT_TIMEOUT_MS = 6500;
-const QUEUE_TTL_MS = 8000;
+const MAX_AUTO_RECONNECT_ATTEMPTS = 10;
+const CONNECT_TIMEOUT_MS = 10000;
+const QUEUE_TTL_MS = 10000;
 
 export class PeerDirectClient {
   private peer: Peer | null = null;
@@ -64,9 +65,14 @@ export class PeerDirectClient {
 
   private backoffStep = 0;
   private reconnectTimer: number | null = null;
+  private reconnectAttempts = 0;
+  private totalReconnects = 0;
+  private everOpened = false;
+  private iceServers: RTCIceServer[] = [];
 
   private connsByDeviceId = new Map<string, DataConnection>();
   private deviceIdByConn = new Map<DataConnection, string>();
+  private connCleanup = new Map<DataConnection, () => void>();
   private pendingTimers = new Map<string, number>();
   private connectingPeerIds = new Set<string>();
   private queuedTargets = new Map<string, number>(); // peerJsId -> expiresAtMs
@@ -83,6 +89,7 @@ export class PeerDirectClient {
   private onPeerDisconnected: (deviceId: string) => void;
   private onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
   private onBinary: (fromDeviceId: string, transferId: string, data: ArrayBuffer) => void;
+  private onRawBinary?: (fromDeviceId: string, data: ArrayBuffer) => void;
   private onConnectIssue: (reason: 'unavailable' | 'timeout' | 'other') => void;
 
   constructor(opts: {
@@ -102,6 +109,7 @@ export class PeerDirectClient {
     onPeerDisconnected: (deviceId: string) => void;
     onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
     onBinary: (fromDeviceId: string, transferId: string, data: ArrayBuffer) => void;
+    onRawBinary?: (fromDeviceId: string, data: ArrayBuffer) => void;
     onConnectIssue: (reason: 'unavailable' | 'timeout' | 'other') => void;
   }) {
     this.shortCode = opts.shortCode;
@@ -114,8 +122,15 @@ export class PeerDirectClient {
     this.onPeerDisconnected = opts.onPeerDisconnected;
     this.onMessage = opts.onMessage;
     this.onBinary = opts.onBinary;
+    this.onRawBinary = opts.onRawBinary;
     this.onConnectIssue = opts.onConnectIssue;
 
+    void this.bootstrap();
+  }
+
+  private async bootstrap(): Promise<void> {
+    this.iceServers = await loadIceServers();
+    if (this.closed) return;
     this.initPeer(`chuits-p2p-${this.shortCode}`);
   }
 
@@ -137,6 +152,8 @@ export class PeerDirectClient {
 
   private scheduleReconnect(forceRecreate = false): void {
     if (this.closed || this.reconnectTimer !== null) return;
+    if (this.reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) return;
+    this.reconnectAttempts += 1;
     const delay = RECONNECT_BACKOFF_MS[Math.min(this.backoffStep, RECONNECT_BACKOFF_MS.length - 1)];
     this.backoffStep = Math.min(this.backoffStep + 1, RECONNECT_BACKOFF_MS.length - 1);
     this.reconnectTimer = window.setTimeout(() => {
@@ -185,7 +202,7 @@ export class PeerDirectClient {
 
     try {
       const peer = new Peer(requestedPeerId, {
-        config: { iceServers: ICE_SERVERS },
+        config: { iceServers: this.iceServers.length > 0 ? this.iceServers : undefined },
         debug: 0,
       });
       this.peer = peer;
@@ -203,7 +220,12 @@ export class PeerDirectClient {
           window.clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        if (this.everOpened) {
+          this.totalReconnects += 1;
+        }
+        this.everOpened = true;
         this.backoffStep = 0;
+        this.reconnectAttempts = 0;
         this.peerJsId = assignedId;
         this.onStatusChange(true);
         this.onReady(this.shortCode, assignedId);
@@ -307,13 +329,7 @@ export class PeerDirectClient {
       }
     };
 
-    if (conn.open) {
-      sendHello();
-    } else {
-      conn.on('open', sendHello);
-    }
-
-    conn.on('data', (payload) => {
+    const handleData = (payload: unknown) => {
       const fromId = this.deviceIdByConn.get(conn);
 
       if (typeof payload === 'string') {
@@ -341,7 +357,21 @@ export class PeerDirectClient {
         return;
       }
 
-      if (payload && typeof payload === 'object' && fromId) {
+      if (!fromId) return;
+
+      if (payload instanceof ArrayBuffer) {
+        this.onRawBinary?.(fromId, payload);
+        return;
+      }
+
+      if (payload instanceof Uint8Array) {
+        const copy = new Uint8Array(new ArrayBuffer(payload.byteLength));
+        copy.set(payload);
+        this.onRawBinary?.(fromId, copy.buffer);
+        return;
+      }
+
+      if (payload && typeof payload === 'object') {
         const maybePacket = payload as { transferId?: string; chunk?: unknown };
         if (
           typeof maybePacket.transferId === 'string' &&
@@ -352,13 +382,19 @@ export class PeerDirectClient {
           typeof maybePacket.transferId === 'string' &&
           maybePacket.chunk instanceof Uint8Array
         ) {
-          const copy = new Uint8Array(maybePacket.chunk).buffer;
-          this.onBinary(fromId, maybePacket.transferId, copy);
+          const copy = new Uint8Array(new ArrayBuffer(maybePacket.chunk.byteLength));
+          copy.set(maybePacket.chunk);
+          this.onBinary(fromId, maybePacket.transferId, copy.buffer);
         }
       }
-    });
+    };
 
     const handleClose = () => {
+      const cleanup = this.connCleanup.get(conn);
+      if (cleanup) {
+        this.connCleanup.delete(conn);
+        cleanup();
+      }
       if (conn.peer) this.clearTargetPending(conn.peer);
       const remoteId = this.deviceIdByConn.get(conn);
       this.deviceIdByConn.delete(conn);
@@ -368,6 +404,20 @@ export class PeerDirectClient {
       }
     };
 
+    const cleanupListeners = () => {
+      conn.off('open', sendHello);
+      conn.off('data', handleData);
+      conn.off('close', handleClose);
+      conn.off('error', handleClose);
+    };
+    this.connCleanup.set(conn, cleanupListeners);
+
+    if (conn.open) {
+      sendHello();
+    } else {
+      conn.on('open', sendHello);
+    }
+    conn.on('data', handleData);
     conn.on('close', handleClose);
     conn.on('error', handleClose);
   }
@@ -452,11 +502,37 @@ export class PeerDirectClient {
     }
   }
 
-  public getBufferedAmount(deviceId: string): number {
+  public sendRawBinary(deviceId: string, frame: ArrayBuffer): boolean {
+    const conn = this.connsByDeviceId.get(deviceId);
+    if (!this.isConnUsable(conn)) return false;
+    try {
+      conn!.send(frame);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public getDataChannel(deviceId: string): RTCDataChannel | null {
     const conn = this.connsByDeviceId.get(deviceId) as
       | (DataConnection & { dataChannel?: RTCDataChannel })
       | undefined;
-    return conn?.dataChannel?.bufferedAmount ?? 0;
+    return conn?.dataChannel ?? null;
+  }
+
+  public getBufferedAmount(deviceId: string): number {
+    return this.getDataChannel(deviceId)?.bufferedAmount ?? 0;
+  }
+
+  public async getConnectionStats(deviceId: string): Promise<WebRtcStatsSnapshot> {
+    const conn = this.connsByDeviceId.get(deviceId) as
+      | (DataConnection & { peerConnection?: RTCPeerConnection })
+      | undefined;
+    return extractWebRtcStats(conn?.peerConnection ?? null);
+  }
+
+  public getReconnectCount(): number {
+    return this.totalReconnects;
   }
 
   public ensureConnected(): void {
@@ -466,6 +542,7 @@ export class PeerDirectClient {
       this.reconnectTimer = null;
     }
     this.backoffStep = 0;
+    this.reconnectAttempts = 0;
     if (!this.peer || this.peer.destroyed) {
       const nextId = this.useFallbackId
         ? `chuits-p2p-${this.shortCode}-${Math.random().toString(36).slice(2, 6)}`
@@ -514,6 +591,8 @@ export class PeerDirectClient {
     this.pendingTimers.clear();
     this.connectingPeerIds.clear();
     this.queuedTargets.clear();
+    this.connCleanup.forEach((cleanup) => cleanup());
+    this.connCleanup.clear();
     this.connsByDeviceId.forEach((c) => {
       try {
         c.close();

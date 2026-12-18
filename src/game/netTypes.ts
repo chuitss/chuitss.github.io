@@ -22,6 +22,7 @@ export interface RoomSummary {
 
 export interface NetArenaSnapshot {
   seq?: number;
+  ts?: number;
   phase: GamePhase;
   roundNumber: number;
   targetScore: number;
@@ -38,8 +39,9 @@ export interface NetArenaSnapshot {
 }
 
 export type ClientMessage =
-  | { type: 'create_room'; targetScore: number; mapSize: MapSizePreset; playerName?: string }
-  | { type: 'join_room'; code: string; playerName?: string }
+  | { type: 'create_room'; targetScore: number; mapSize: MapSizePreset; playerName?: string; sessionId?: string }
+  | { type: 'join_room'; code: string; playerName?: string; sessionId?: string }
+  | { type: 'rejoin_room'; code: string; sessionId: string; playerName?: string }
   | { type: 'leave_room' }
   | { type: 'set_slot'; slotIndex: number; mode: 'bot' | 'empty' }
   | { type: 'update_config'; targetScore: number; mapSize: MapSizePreset }
@@ -47,6 +49,7 @@ export type ClientMessage =
   | { type: 'restart_match' }
   | { type: 'return_lobby' }
   | { type: 'request_sync' }
+  | { type: 'ping'; clientTs: number }
   | {
       type: 'input';
       forward: boolean;
@@ -58,9 +61,10 @@ export type ClientMessage =
     };
 
 export type ServerMessage =
-  | { type: 'room_joined'; code: string; playerSlotId: number; room: RoomSummary; peerJsId?: string }
+  | { type: 'room_joined'; code: string; playerSlotId: number; room: RoomSummary; peerJsId?: string; sessionId?: string }
   | { type: 'room_updated'; room: RoomSummary }
   | { type: 'arena_snapshot'; state: NetArenaSnapshot }
+  | { type: 'pong'; clientTs: number; serverTs: number }
   | { type: 'error'; message: string };
 
 export interface LatchedInput extends PlayerInput {
