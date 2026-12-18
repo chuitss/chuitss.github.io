@@ -21,6 +21,7 @@ export interface RoomSummary {
 }
 
 export interface NetArenaSnapshot {
+  seq?: number;
   phase: GamePhase;
   roundNumber: number;
   targetScore: number;
@@ -29,7 +30,7 @@ export interface NetArenaSnapshot {
   tanks: Omit<TankState, 'botMemory'>[];
   projectiles: ProjectileState[];
   powerups: PowerupItem[];
-  scorchMarks: ScorchMark[];
+  scorchMarks?: ScorchMark[];
   roundTime: number;
   lastRoundWinnerId: number | null;
   matchWinnerId: number | null;
@@ -45,6 +46,7 @@ export type ClientMessage =
   | { type: 'start_match' }
   | { type: 'restart_match' }
   | { type: 'return_lobby' }
+  | { type: 'request_sync' }
   | {
       type: 'input';
       forward: boolean;
@@ -56,7 +58,7 @@ export type ClientMessage =
     };
 
 export type ServerMessage =
-  | { type: 'room_joined'; code: string; playerSlotId: number; room: RoomSummary }
+  | { type: 'room_joined'; code: string; playerSlotId: number; room: RoomSummary; peerJsId?: string }
   | { type: 'room_updated'; room: RoomSummary }
   | { type: 'arena_snapshot'; state: NetArenaSnapshot }
   | { type: 'error'; message: string };

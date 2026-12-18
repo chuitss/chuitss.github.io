@@ -65,6 +65,14 @@ export function encodeSubscribe(packetId: number, topic: string): Uint8Array<Arr
   return concatBytes(new Uint8Array([0x82]), remLen, body);
 }
 
+export function encodeUnsubscribe(packetId: number, topic: string): Uint8Array<ArrayBuffer> {
+  const pid = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+  const topicBytes = encodeUtf8String(topic);
+  const body = concatBytes(pid, topicBytes);
+  const remLen = encodeRemainingLength(body.length);
+  return concatBytes(new Uint8Array([0xa2]), remLen, body);
+}
+
 export function encodePublish(topic: string, payloadStr: string): Uint8Array<ArrayBuffer> {
   const topicBytes = encodeUtf8String(topic);
   const payloadBytes = encoder.encode(payloadStr);
@@ -80,7 +88,7 @@ export function encodePingreq(): Uint8Array<ArrayBuffer> {
 export type MqttDecodedPacket =
   | { type: 'CONNACK'; returnCode: number }
   | { type: 'PUBLISH'; topic: string; payload: string }
-  | { type: 'SUBACK'; packetId: number }
+  | { type: 'SUBACK'; packetId: number; returnCode?: number }
   | { type: 'PINGRESP' }
   | { type: 'OTHER'; packetType: number };
 
@@ -132,15 +140,20 @@ export function decodeMqttPackets(buffer: Uint8Array<ArrayBuffer>): {
     } else if (packetType === 3 && body.length >= 2) {
       const topicLen = (body[0] << 8) | body[1];
       let pos = 2 + topicLen;
-      const topic = decoder.decode(body.slice(2, pos));
-      const qos = (flags >> 1) & 0x03;
-      if (qos > 0) pos += 2; // Skip packet ID if QoS 1/2
-      const payload = decoder.decode(body.slice(pos));
-      packets.push({ type: 'PUBLISH', topic, payload });
+      if (pos <= body.length) {
+        const topic = decoder.decode(body.slice(2, pos));
+        const qos = (flags >> 1) & 0x03;
+        if (qos > 0) pos += 2; // Skip packet ID if QoS 1/2
+        if (pos <= body.length) {
+          const payload = decoder.decode(body.slice(pos));
+          packets.push({ type: 'PUBLISH', topic, payload });
+        }
+      }
     } else if (packetType === 9 && body.length >= 2) {
       packets.push({
         type: 'SUBACK',
         packetId: (body[0] << 8) | body[1],
+        returnCode: body.length >= 3 ? body[2] : 0,
       });
     } else if (packetType === 13) {
       packets.push({ type: 'PINGRESP' });

@@ -1,12 +1,5 @@
-import Peer, { DataConnection } from 'peerjs';
-import {
-  decodeMqttPackets,
-  encodeConnect,
-  encodePingreq,
-  encodePublish,
-  encodeSubscribe,
-} from '../utils/mqttLite';
 import { FileDescriptor, PeerDevice } from '../utils/p2pProtocol';
+import { MqttClusterId, MqttClusterPool } from './mqttPool';
 
 export type SignalPayload =
   | {
@@ -52,6 +45,12 @@ export type SignalPayload =
       toId: string;
       files: FileDescriptor[];
       totalSize: number;
+    }
+  | {
+      type: 'transfer-ring';
+      transferId: string;
+      fromId: string;
+      toId: string;
     }
   | {
       type: 'transfer-accept';
@@ -107,68 +106,71 @@ export type SignalPayload =
       data: ArrayBuffer;
     }
   | {
-      type: 'ws-frame';
+      type: 'ws-start';
       transferId: string;
       fromId: string;
+      fromShortCode?: string;
       toId: string;
-      frame: string;
+      totalChunks: number;
+      files: FileDescriptor[];
+      totalSize: number;
     }
   | {
       type: 'ws-chunk';
       transferId: string;
       fromId: string;
       toId: string;
+      seq: number;
       dataB64: string;
+    }
+  | {
+      type: 'ws-end';
+      transferId: string;
+      fromId: string;
+      toId: string;
+      totalChunks: number;
+    }
+  | {
+      type: 'ws-ack';
+      transferId: string;
+      fromId: string;
+      toId: string;
+      receivedCount: number;
+      missing: number[];
+      done: boolean;
+      clusterId?: MqttClusterId;
     };
 
 export type SignalEnvelope = SignalPayload & { msgId?: string };
 
 export type BrokerStatus = 'connecting' | 'connected' | 'local-only';
 
-const MQTT_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
-];
-
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-];
-
-interface BrokerSlot {
-  url: string;
-  ws: WebSocket | null;
-  connected: boolean;
-  buffer: Uint8Array<ArrayBuffer>;
-  pingTimer: number | null;
-  reconnectTimer: number | null;
-}
+const MAX_SEEN_MSG_IDS = 3000;
 
 export class P2PSignalingClient {
   private roomCode: string;
-  private deviceId: string;
+  private readonly deviceId: string;
   private deviceName: string;
-  private platform: string;
+  private readonly platform: string;
   private shortCode: string;
 
   private bc: BroadcastChannel | null = null;
-  private brokers: BrokerSlot[] = [];
+  private pool: MqttClusterPool;
   private presenceTimer: number | null = null;
   private closed = false;
   private seenMsgIds = new Set<string>();
-  private subPacketId = 1;
+  private peerClusters = new Map<string, Set<MqttClusterId>>();
+  private pairedCodes = new Set<string>();
+  private lastStatus: BrokerStatus | null = null;
+  private poolStatus: 'connecting' | 'connected' | 'offline' = 'connecting';
 
-  // PeerJS Room Relay (port 443 fallback when MQTT is blocked on mobile/LAN)
-  private roomPeer: Peer | null = null;
-  private roomPeerReady = false;
-  private hubPeer: Peer | null = null;
-  private hubMembers = new Set<DataConnection>();
-  private hubClientConn: DataConnection | null = null;
-  private hubRetryTimer: number | null = null;
-
-  private onSignal: (msg: SignalEnvelope, source: 'local-tab' | 'network') => void;
+  private onSignal: (
+    msg: SignalEnvelope,
+    source: 'local-tab' | 'network',
+    clusterId?: MqttClusterId
+  ) => void;
   private onStatusChange: (status: BrokerStatus) => void;
+  private onCodeReady?: (clusterId: MqttClusterId) => void;
 
   private handleWakeBound: () => void;
 
@@ -178,8 +180,13 @@ export class P2PSignalingClient {
     deviceName: string;
     platform: string;
     shortCode: string;
-    onSignal: (msg: SignalEnvelope, source: 'local-tab' | 'network') => void;
+    onSignal: (
+      msg: SignalEnvelope,
+      source: 'local-tab' | 'network',
+      clusterId?: MqttClusterId
+    ) => void;
     onStatusChange: (status: BrokerStatus) => void;
+    onCodeReady?: (clusterId: MqttClusterId) => void;
   }) {
     this.roomCode = opts.roomCode;
     this.deviceId = opts.deviceId;
@@ -188,6 +195,50 @@ export class P2PSignalingClient {
     this.shortCode = opts.shortCode;
     this.onSignal = opts.onSignal;
     this.onStatusChange = opts.onStatusChange;
+    this.onCodeReady = opts.onCodeReady;
+
+    this.initBroadcastChannel();
+
+    this.pool = new MqttClusterPool({
+      clientPrefix: 'chp',
+      onMessage: (_topic, payload, clusterId) => {
+        try {
+          const parsed = JSON.parse(payload) as SignalEnvelope;
+          this.handleIncoming(parsed, 'network', clusterId);
+        } catch {
+          // Ignore malformed JSON
+        }
+      },
+      onTopicSubscribed: (clusterId, topic) => {
+        if (this.closed) return;
+        this.recomputeStatus();
+        if (topic === this.topic) {
+          this.publishOnCluster(clusterId, this.topic, {
+            type: 'who-is-here',
+            fromId: this.deviceId,
+          });
+          this.publishOnCluster(clusterId, this.topic, {
+            type: 'presence',
+            fromId: this.deviceId,
+            name: this.deviceName,
+            platform: this.platform,
+            shortCode: this.shortCode,
+            ts: Date.now(),
+          });
+        } else if (topic === this.codeTopic) {
+          this.onCodeReady?.(clusterId);
+        }
+      },
+      onStatusChange: (status) => {
+        this.poolStatus = status;
+        this.recomputeStatus();
+      },
+    });
+
+    this.pool.subscribe(this.topic);
+    if (this.shortCode) {
+      this.pool.subscribe(this.codeTopic);
+    }
 
     this.handleWakeBound = () => {
       if (this.closed) return;
@@ -196,10 +247,6 @@ export class P2PSignalingClient {
       this.broadcastWhoIsHere();
       this.broadcastPresence();
     };
-
-    this.initBroadcastChannel();
-    this.initAllMqttBrokers();
-    this.initPeerJsRoomRelay();
 
     document.addEventListener('visibilitychange', this.handleWakeBound);
     window.addEventListener('online', this.handleWakeBound);
@@ -224,38 +271,57 @@ export class P2PSignalingClient {
     return `chuits-hub/code/v1/${code}`;
   }
 
-  private get hubId(): string {
-    const safeRoom = this.roomCode.replace(/[^a-z0-9_-]/gi, '').slice(0, 20) || 'lan';
-    return `chuits-dir-${safeRoom}`;
+  private makeMsgId(): string {
+    return `${this.deviceId.slice(-4)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  private recomputeStatus() {
-    if (this.closed) return;
-    const anyMqtt = this.brokers.some((b) => b.connected);
-    const anyPeerRelay =
-      (this.hubClientConn && this.hubClientConn.open) ||
-      (this.hubPeer !== null && !this.hubPeer.destroyed);
-    if (anyMqtt || anyPeerRelay) {
-      this.onStatusChange('connected');
-    } else if (
-      this.brokers.some((b) => b.ws?.readyState === WebSocket.CONNECTING) ||
-      this.roomPeerReady
-    ) {
-      this.onStatusChange('connecting');
+  private recomputeStatus(): void {
+    if (this.closed || !this.pool) return;
+    const readyTopic = this.shortCode ? this.codeTopic : this.topic;
+    let next: BrokerStatus;
+    if (this.pool.isTopicReady(readyTopic)) {
+      next = 'connected';
+    } else if (this.poolStatus === 'connecting' || this.pool.hasAnyConnected()) {
+      next = 'connecting';
     } else {
-      this.onStatusChange('local-only');
+      next = 'local-only';
+    }
+
+    if (next !== this.lastStatus) {
+      this.lastStatus = next;
+      this.onStatusChange(next);
     }
   }
 
-  private handleIncoming(msg: SignalEnvelope, source: 'local-tab' | 'network') {
-    if (!msg || msg.fromId === this.deviceId) return;
+  private handleIncoming(
+    msg: SignalEnvelope,
+    source: 'local-tab' | 'network',
+    clusterId?: MqttClusterId
+  ): void {
+    if (!msg || typeof msg !== 'object' || msg.fromId === this.deviceId) return;
+
+    // Record reachable MQTT clusters BEFORE msgId deduplication so we know every
+    // shared cluster (allowing HiveMQ to be preferred over EMQX for relays).
+    if (clusterId && msg.fromId) {
+      let set = this.peerClusters.get(msg.fromId);
+      if (!set) {
+        set = new Set<MqttClusterId>();
+        this.peerClusters.set(msg.fromId, set);
+      }
+      set.add(clusterId);
+    }
+
     if (msg.msgId) {
       if (this.seenMsgIds.has(msg.msgId)) return;
       this.seenMsgIds.add(msg.msgId);
-      if (this.seenMsgIds.size > 1200) {
+      if (this.seenMsgIds.size > MAX_SEEN_MSG_IDS) {
         const first = this.seenMsgIds.values().next().value;
         if (first) this.seenMsgIds.delete(first);
       }
+    }
+
+    if ((msg.type === 'code-knock' || msg.type === 'code-ack') && msg.shortCode) {
+      this.pairedCodes.add(msg.shortCode);
     }
 
     if (msg.type === 'who-is-here') {
@@ -263,10 +329,10 @@ export class P2PSignalingClient {
       return;
     }
 
-    this.onSignal(msg, source);
+    this.onSignal(msg, source, clusterId);
   }
 
-  private initBroadcastChannel() {
+  private initBroadcastChannel(): void {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
       // Fixed channel name so tabs in the same browser always discover each other
@@ -280,305 +346,63 @@ export class P2PSignalingClient {
     }
   }
 
-  private initAllMqttBrokers() {
-    this.onStatusChange('connecting');
-    this.brokers = MQTT_BROKERS.map((url) => ({
-      url,
-      ws: null,
-      connected: false,
-      buffer: new Uint8Array(new ArrayBuffer(0)),
-      pingTimer: null,
-      reconnectTimer: null,
-    }));
-    this.brokers.forEach((slot) => this.connectBrokerSlot(slot));
+  private publishOnCluster(clusterId: MqttClusterId, topic: string, msg: SignalPayload): void {
+    const envelope: SignalEnvelope = { ...msg, msgId: this.makeMsgId() };
+    this.pool.publishToCluster(clusterId, topic, JSON.stringify(envelope));
   }
 
-  private subscribeSlot(slot: BrokerSlot) {
-    if (!slot.ws || slot.ws.readyState !== WebSocket.OPEN || !slot.connected) return;
-    slot.ws.send(encodeSubscribe(this.subPacketId++, this.topic));
-    if (this.shortCode) {
-      slot.ws.send(encodeSubscribe(this.subPacketId++, this.codeTopic));
-    }
-  }
-
-  private connectBrokerSlot(slot: BrokerSlot) {
-    if (this.closed || typeof WebSocket === 'undefined') return;
-    if (
-      slot.ws &&
-      (slot.ws.readyState === WebSocket.OPEN || slot.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    try {
-      const ws = new WebSocket(slot.url, 'mqtt');
-      ws.binaryType = 'arraybuffer';
-      slot.ws = ws;
-      slot.connected = false;
-      slot.buffer = new Uint8Array(new ArrayBuffer(0));
-
-      const connectTimeout = window.setTimeout(() => {
-        if (!slot.connected && ws.readyState !== WebSocket.CLOSED) {
-          ws.close();
-        }
-      }, 6000);
-
-      ws.onopen = () => {
-        if (this.closed) {
-          ws.close();
-          return;
-        }
-        const clientId = `ch_${this.deviceId.slice(-8)}_${Math.random().toString(36).slice(2, 6)}`;
-        ws.send(encodeConnect(clientId, 30));
-      };
-
-      ws.onmessage = (ev) => {
-        if (!(ev.data instanceof ArrayBuffer)) return;
-        const incoming = new Uint8Array(ev.data);
-        const merged = new Uint8Array(new ArrayBuffer(slot.buffer.length + incoming.length));
-        merged.set(slot.buffer, 0);
-        merged.set(incoming, slot.buffer.length);
-
-        const { packets, rest } = decodeMqttPackets(merged);
-        slot.buffer = rest;
-
-        for (const pkt of packets) {
-          if (pkt.type === 'CONNACK') {
-            window.clearTimeout(connectTimeout);
-            if (pkt.returnCode === 0) {
-              slot.connected = true;
-              this.recomputeStatus();
-              this.subscribeSlot(slot);
-              this.broadcastWhoIsHere();
-              this.broadcastPresence();
-              if (slot.pingTimer) window.clearInterval(slot.pingTimer);
-              slot.pingTimer = window.setInterval(() => {
-                if (slot.ws && slot.ws.readyState === WebSocket.OPEN) {
-                  slot.ws.send(encodePingreq());
-                }
-              }, 20000);
-            }
-          } else if (pkt.type === 'PUBLISH') {
-            try {
-              const parsed = JSON.parse(pkt.payload) as SignalEnvelope;
-              this.handleIncoming(parsed, 'network');
-            } catch {
-              // Ignore malformed JSON
-            }
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        // Handled by onclose
-      };
-
-      ws.onclose = () => {
-        window.clearTimeout(connectTimeout);
-        slot.connected = false;
-        if (slot.pingTimer) {
-          window.clearInterval(slot.pingTimer);
-          slot.pingTimer = null;
-        }
-        this.recomputeStatus();
-        if (!this.closed) {
-          if (slot.reconnectTimer) window.clearTimeout(slot.reconnectTimer);
-          slot.reconnectTimer = window.setTimeout(() => {
-            this.connectBrokerSlot(slot);
-          }, 3000);
-        }
-      };
-    } catch {
-      this.recomputeStatus();
-    }
-  }
-
-  private initPeerJsRoomRelay() {
-    if (this.closed) return;
-    try {
-      const memberPeer = new Peer({
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
-      });
-      this.roomPeer = memberPeer;
-
-      memberPeer.on('open', () => {
-        if (this.closed) return;
-        this.roomPeerReady = true;
-        this.connectToRoomHub();
-      });
-
-      memberPeer.on('error', (err) => {
-        if (this.closed) return;
-        if (err.type === 'peer-unavailable') {
-          this.tryBecomeRoomHub();
-        }
-      });
-
-      memberPeer.on('disconnected', () => {
-        if (!this.closed && !memberPeer.destroyed) {
-          window.setTimeout(() => {
-            if (!this.closed && !memberPeer.destroyed) {
-              try {
-                memberPeer.reconnect();
-              } catch {
-                // Ignore
-              }
-            }
-          }, 1500);
-        }
-      });
-    } catch {
-      // Ignore
-    }
-  }
-
-  private connectToRoomHub() {
-    if (this.closed || !this.roomPeer || this.roomPeer.destroyed) return;
-    if (this.hubPeer && !this.hubPeer.destroyed) return;
-    if (this.hubClientConn && this.hubClientConn.open) return;
-
-    const conn = this.roomPeer.connect(this.hubId, { reliable: true });
-    this.hubClientConn = conn;
-
-    conn.on('open', () => {
-      if (this.closed) {
-        conn.close();
-        return;
-      }
-      this.recomputeStatus();
-      this.broadcastWhoIsHere();
-      this.broadcastPresence();
-    });
-
-    conn.on('data', (raw) => {
-      if (typeof raw === 'string') {
-        try {
-          const parsed = JSON.parse(raw) as SignalEnvelope;
-          this.handleIncoming(parsed, 'network');
-        } catch {
-          // Ignore
-        }
-      }
-    });
-
-    conn.on('close', () => {
-      this.hubClientConn = null;
-      this.recomputeStatus();
-      if (!this.closed) {
-        const jitter = 400 + Math.floor(Math.random() * 900);
-        if (this.hubRetryTimer) window.clearTimeout(this.hubRetryTimer);
-        this.hubRetryTimer = window.setTimeout(() => {
-          this.connectToRoomHub();
-        }, jitter);
-      }
-    });
-
-    conn.on('error', () => {
-      // Handled by peer error / close
-    });
-  }
-
-  private tryBecomeRoomHub() {
-    if (this.closed || this.hubPeer) return;
-    try {
-      const hub = new Peer(this.hubId, {
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
-      });
-      this.hubPeer = hub;
-
-      hub.on('open', () => {
-        if (this.closed) {
-          hub.destroy();
-          return;
-        }
-        this.recomputeStatus();
-      });
-
-      hub.on('connection', (memberConn) => {
-        this.hubMembers.add(memberConn);
-        memberConn.on('data', (raw) => {
-          if (typeof raw !== 'string') return;
-          this.hubMembers.forEach((other) => {
-            if (other !== memberConn && other.open) {
-              try {
-                other.send(raw);
-              } catch {
-                // Ignore
-              }
-            }
-          });
-          try {
-            const parsed = JSON.parse(raw) as SignalEnvelope;
-            this.handleIncoming(parsed, 'network');
-          } catch {
-            // Ignore
-          }
-        });
-        memberConn.on('close', () => {
-          this.hubMembers.delete(memberConn);
-        });
-      });
-
-      hub.on('error', (err) => {
-        if (err.type === 'unavailable-id') {
-          hub.destroy();
-          this.hubPeer = null;
-          window.setTimeout(() => this.connectToRoomHub(), 250);
-        }
-      });
-    } catch {
-      this.hubPeer = null;
-    }
-  }
-
-  public setLanRoom(newRoom: string) {
-    if (!newRoom || newRoom === this.roomCode) return;
+  public setLanRoom(newRoom: string): void {
+    if (!newRoom || newRoom === this.roomCode || this.closed) return;
+    const oldTopic = this.topic;
     this.roomCode = newRoom;
-    for (const slot of this.brokers) {
-      this.subscribeSlot(slot);
-    }
+    this.pool.unsubscribe(oldTopic);
+    this.pool.subscribe(this.topic);
     this.broadcastWhoIsHere();
     this.broadcastPresence();
   }
 
-  public ensureConnected() {
-    this.brokers.forEach((slot) => this.connectBrokerSlot(slot));
-    if (this.roomPeer && this.roomPeer.disconnected && !this.roomPeer.destroyed) {
-      try {
-        this.roomPeer.reconnect();
-      } catch {
-        // Ignore
-      }
-    }
-    if (!this.hubPeer && (!this.hubClientConn || !this.hubClientConn.open)) {
-      this.connectToRoomHub();
-    }
+  public ensureConnected(): void {
+    this.pool.ensureConnected(false);
   }
 
-  public updateDeviceName(newName: string) {
+  public hasAnyBrokerConnected(): boolean {
+    return this.pool.hasAnyConnected();
+  }
+
+  public getPreferredCluster(peerId: string): MqttClusterId | undefined {
+    const connected = this.pool.getConnectedClusters(); // Ordered: hivemq, then emqx
+    if (connected.length === 0) return undefined;
+    const peerSet = this.peerClusters.get(peerId);
+    if (peerSet) {
+      for (const cid of connected) {
+        if (peerSet.has(cid)) return cid;
+      }
+    }
+    return connected[0];
+  }
+
+  public updateDeviceName(newName: string): void {
     this.deviceName = newName;
     this.broadcastPresence();
   }
 
-  public updateShortCode(newCode: string) {
-    if (this.shortCode === newCode) return;
+  public updateShortCode(newCode: string): void {
+    if (this.shortCode === newCode || this.closed) return;
+    if (this.shortCode) this.pool.unsubscribe(this.codeTopic);
     this.shortCode = newCode;
-    for (const slot of this.brokers) {
-      this.subscribeSlot(slot);
-    }
+    if (this.shortCode) this.pool.subscribe(this.codeTopic);
+    this.recomputeStatus();
     this.broadcastPresence();
   }
 
-  public broadcastWhoIsHere() {
+  public broadcastWhoIsHere(): void {
     this.send({
       type: 'who-is-here',
       fromId: this.deviceId,
     });
   }
 
-  public broadcastPresence() {
+  public broadcastPresence(): void {
     this.send({
       type: 'presence',
       fromId: this.deviceId,
@@ -589,9 +413,10 @@ export class P2PSignalingClient {
     });
   }
 
-  public knockCode(targetCode: string, peerJsId?: string) {
+  public knockCode(targetCode: string, peerJsId?: string): void {
     const clean = targetCode.replace(/\D/g, '');
     if (clean.length < 4) return;
+    this.pairedCodes.add(clean);
     this.sendToTopics([this.topic, this.topicForCode(clean)], {
       type: 'code-knock',
       fromId: this.deviceId,
@@ -603,21 +428,45 @@ export class P2PSignalingClient {
     });
   }
 
-  public sendToPeer(targetShortCode: string | undefined, msg: SignalPayload) {
-    const topics = targetShortCode
-      ? [this.topicForCode(targetShortCode)]
-      : [this.topic];
-    this.sendToTopics(topics, msg);
+  public sendToPeer(targetShortCode: string | undefined, msg: SignalPayload): void {
+    if (targetShortCode) {
+      this.pairedCodes.add(targetShortCode);
+      this.sendToTopics([this.topicForCode(targetShortCode)], msg);
+    } else {
+      this.sendToTopics([this.topic], msg);
+    }
   }
 
-  public send(msg: SignalPayload) {
+  /**
+   * Sends an MQTT-only relay frame pinned to `preferredClusterId` when connected,
+   * or fans out across all connected clusters if omitted/disconnected.
+   * Returns the number of MQTT clusters published to.
+   */
+  public sendRelay(
+    targetShortCode: string | undefined,
+    preferredClusterId: MqttClusterId | undefined,
+    msg: SignalPayload
+  ): number {
+    if (this.closed) return 0;
+    const envelope: SignalEnvelope = { ...msg, msgId: this.makeMsgId() };
+    const serialized = JSON.stringify(envelope);
+    const targetTopic = targetShortCode ? this.topicForCode(targetShortCode) : this.topic;
+
+    if (preferredClusterId && this.pool.publishToCluster(preferredClusterId, targetTopic, serialized)) {
+      return 1;
+    }
+    return this.pool.publishAll(targetTopic, serialized);
+  }
+
+  public send(msg: SignalPayload): void {
     this.sendToTopics([this.topic], msg);
   }
 
-  private sendToTopics(topics: string[], msg: SignalPayload) {
+  private sendToTopics(topics: string[], msg: SignalPayload): void {
+    if (this.closed) return;
     const envelope: SignalEnvelope = {
       ...msg,
-      msgId: `${this.deviceId.slice(-4)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      msgId: this.makeMsgId(),
     };
     const serialized = JSON.stringify(envelope);
 
@@ -629,74 +478,55 @@ export class P2PSignalingClient {
       }
     }
 
-    for (const slot of this.brokers) {
-      if (slot.ws && slot.ws.readyState === WebSocket.OPEN && slot.connected) {
-        for (const t of topics) {
-          try {
-            slot.ws.send(encodePublish(t, serialized));
-          } catch {
-            // Ignore
-          }
-        }
-      }
-    }
-
-    if (this.hubClientConn && this.hubClientConn.open) {
-      try {
-        this.hubClientConn.send(serialized);
-      } catch {
-        // Ignore
-      }
-    }
-
-    if (this.hubPeer && !this.hubPeer.destroyed) {
-      this.hubMembers.forEach((memberConn) => {
-        if (memberConn.open) {
-          try {
-            memberConn.send(serialized);
-          } catch {
-            // Ignore
-          }
-        }
-      });
+    for (const t of topics) {
+      this.pool.publishAll(t, serialized);
     }
   }
 
-  public sendLocalOnly(msg: SignalPayload) {
-    if (!this.bc) return;
+  public sendLocalOnly(msg: SignalPayload): void {
+    if (!this.bc || this.closed) return;
     try {
       this.bc.postMessage({
         ...msg,
-        msgId: `${this.deviceId.slice(-4)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        msgId: this.makeMsgId(),
       });
     } catch {
       // Ignore
     }
   }
 
-  public destroy() {
-    this.closed = true;
+  public destroy(): void {
+    if (this.closed) return;
     document.removeEventListener('visibilitychange', this.handleWakeBound);
     window.removeEventListener('online', this.handleWakeBound);
     window.removeEventListener('focus', this.handleWakeBound);
     try {
-      this.send({ type: 'leave', fromId: this.deviceId });
+      const leaveTopics = [this.topic];
+      this.pairedCodes.forEach((code) => {
+        if (code && code !== this.shortCode) {
+          leaveTopics.push(this.topicForCode(code));
+        }
+      });
+      this.sendToTopics(leaveTopics, { type: 'leave', fromId: this.deviceId });
     } catch {
       // Ignore
     }
-    if (this.presenceTimer) window.clearInterval(this.presenceTimer);
-    if (this.hubRetryTimer) window.clearTimeout(this.hubRetryTimer);
-    if (this.bc) this.bc.close();
-    for (const slot of this.brokers) {
-      if (slot.pingTimer) window.clearInterval(slot.pingTimer);
-      if (slot.reconnectTimer) window.clearTimeout(slot.reconnectTimer);
-      if (slot.ws) slot.ws.close();
+    this.closed = true;
+    if (this.presenceTimer !== null) {
+      window.clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
     }
-    this.hubMembers.forEach((c) => c.close());
-    this.hubMembers.clear();
-    if (this.hubClientConn) this.hubClientConn.close();
-    if (this.roomPeer) this.roomPeer.destroy();
-    if (this.hubPeer) this.hubPeer.destroy();
+    if (this.bc) {
+      try {
+        this.bc.close();
+      } catch {
+        // Ignore
+      }
+      this.bc = null;
+    }
+    this.pairedCodes.clear();
+    this.peerClusters.clear();
+    this.pool.destroy();
   }
 }
 

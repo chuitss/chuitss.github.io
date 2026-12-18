@@ -136,6 +136,9 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const netLastHudSyncRef = useRef<number>(0);
   const netHudKeyRef = useRef<string>('');
   const lastSentInputKeyRef = useRef<string>('');
+  const lastSnapshotSeqRef = useRef<number>(-1);
+  const clientMazeRoundRef = useRef<number>(-1);
+  const lastSyncRequestMsRef = useRef<number>(0);
 
   const rendererRef = useRef<ArenaRenderer>(new ArenaRenderer());
   const inputTrackerRef = useRef<InputTracker>(new InputTracker());
@@ -185,10 +188,40 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
     (snap: NetArenaSnapshot) => {
       const prevArena = arenaRef.current;
       const wasTitle = appPhaseRef.current === 'title';
+
+      // Ignore stale / out-of-order snapshots within the same round
+      if (
+        snap.seq !== undefined &&
+        !wasTitle &&
+        snap.roundNumber === prevArena.roundNumber &&
+        snap.seq <= lastSnapshotSeqRef.current
+      ) {
+        return;
+      }
+
       const roundChanged =
         wasTitle ||
         prevArena.roundNumber !== snap.roundNumber ||
         (prevArena.phase !== 'playing' && snap.phase === 'playing');
+
+      if (snap.seq !== undefined) {
+        lastSnapshotSeqRef.current = roundChanged
+          ? snap.seq
+          : Math.max(lastSnapshotSeqRef.current, snap.seq);
+      }
+
+      if (snap.maze) {
+        clientMazeRoundRef.current = snap.roundNumber;
+      } else if (snap.roundNumber !== clientMazeRoundRef.current) {
+        const nowMs = performance.now();
+        if (
+          nowMs - lastSyncRequestMsRef.current >= 500 &&
+          transportRef.current?.isOpen()
+        ) {
+          lastSyncRequestMsRef.current = nowMs;
+          transportRef.current.send({ type: 'request_sync' });
+        }
+      }
 
       if (roundChanged) {
         rendererRef.current.resetEffects();
@@ -220,6 +253,22 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
         return { ...st };
       });
 
+      const prevProjMap = new Map(prevArena.projectiles.map((p) => [p.id, p]));
+      const nextProjectiles = snap.projectiles.map((p) => {
+        if (p.trail && p.trail.length > 0) return p;
+        const prev = !roundChanged ? prevProjMap.get(p.id) : undefined;
+        const trail = prev ? prev.trail.slice(-9) : [];
+        trail.push({ x: p.x, y: p.y });
+        return { ...p, trail };
+      });
+
+      const nextScorchMarks =
+        snap.scorchMarks !== undefined
+          ? snap.scorchMarks
+          : roundChanged
+          ? []
+          : prevArena.scorchMarks;
+
       arenaRef.current = {
         phase: snap.phase,
         roundNumber: snap.roundNumber,
@@ -227,9 +276,9 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
         mapSize: snap.mapSize,
         maze,
         tanks: nextTanks,
-        projectiles: snap.projectiles,
+        projectiles: nextProjectiles,
         powerups: snap.powerups,
-        scorchMarks: snap.scorchMarks,
+        scorchMarks: nextScorchMarks,
         nextEntityId: prevArena.nextEntityId,
         roundTime: snap.roundTime,
         powerupSpawnTimer: 0,
@@ -272,6 +321,8 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
       }
 
       if (msg.type === 'room_joined') {
+        lastSnapshotSeqRef.current = -1;
+        clientMazeRoundRef.current = -1;
         setNetError(null);
         setRoom(msg.room);
         setLocalSlotId(msg.playerSlotId);
@@ -283,6 +334,8 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
         setRoom(msg.room);
         if (!msg.room.inGame && isOnlineActiveRef.current) {
           isOnlineActiveRef.current = false;
+          lastSnapshotSeqRef.current = -1;
+          clientMazeRoundRef.current = -1;
           netTargetsRef.current.clear();
           appPhaseRef.current = 'title';
           arenaRef.current = createAttractArena();
@@ -304,6 +357,8 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
     setNetConnecting(false);
     const hadSession = isOnlineActiveRef.current || roomRef.current !== null;
     isOnlineActiveRef.current = false;
+    lastSnapshotSeqRef.current = -1;
+    clientMazeRoundRef.current = -1;
     netTargetsRef.current.clear();
     setRoom(null);
     setLocalSlotId(null);
@@ -368,7 +423,7 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
           }
           fallbackToStatic();
         }
-      }, 1800);
+      }, 3500);
 
       let ws: WebSocket;
       try {
@@ -518,13 +573,19 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const handleReturnTitle = useCallback(() => {
     if (isOnlineActiveRef.current) {
       isOnlineActiveRef.current = false;
+      lastSnapshotSeqRef.current = -1;
+      clientMazeRoundRef.current = -1;
       netTargetsRef.current.clear();
       const isHost =
         roomRef.current !== null && localSlotIdRef.current === roomRef.current.hostSlotId;
       if (isHost) {
-        void sendNet({ type: 'return_lobby' });
+        if (transportRef.current?.isOpen()) {
+          transportRef.current.send({ type: 'return_lobby' });
+        }
       } else {
-        void sendNet({ type: 'leave_room' });
+        if (transportRef.current?.isOpen()) {
+          transportRef.current.send({ type: 'leave_room' });
+        }
         setRoom(null);
         setLocalSlotId(null);
         localSlotIdRef.current = null;
@@ -535,7 +596,7 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
     rendererRef.current.resetEffects();
     inputTrackerRef.current.clearAll();
     syncHudFromArena(arenaRef.current, 'title');
-  }, [sendNet, syncHudFromArena]);
+  }, [syncHudFromArena]);
 
   const handleExitToHub = useCallback(() => {
     transportRef.current?.close();
@@ -875,7 +936,11 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
           }
           onJoinRoom={() => void sendNet({ type: 'join_room', code: joinCode, playerName })}
           onLeaveRoom={() => {
-            void sendNet({ type: 'leave_room' });
+            if (transportRef.current?.isOpen()) {
+              transportRef.current.send({ type: 'leave_room' });
+            }
+            lastSnapshotSeqRef.current = -1;
+            clientMazeRoundRef.current = -1;
             setRoom(null);
             setLocalSlotId(null);
             localSlotIdRef.current = null;

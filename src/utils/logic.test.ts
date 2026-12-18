@@ -17,6 +17,7 @@ import {
   encodePublish,
   encodeRemainingLength,
   encodeSubscribe,
+  encodeUnsubscribe,
 } from './mqttLite';
 import {
   arrayBufferToBase64,
@@ -25,6 +26,7 @@ import {
   formatBytes,
   generateShortCode,
   IncomingFileAssembler,
+  IndexedChunkReceiver,
   sanitizeRoomCode,
   sanitizeShortCode,
   sliceBufferIntoChunks,
@@ -200,4 +202,71 @@ test('p2pProtocol: short code and one-step connect URL helpers', () => {
   const b64 = arrayBufferToBase64(src.buffer);
   const restored = new Uint8Array(base64ToArrayBuffer(b64));
   assert.deepEqual(Array.from(restored), Array.from(src));
+});
+
+test('mqttLite: encodes UNSUBSCRIBE with MQTT 3.1.1 header flags 0xA2', () => {
+  const unsub = encodeUnsubscribe(0x0102, 'a/b');
+  assert.equal(unsub[0], 0xa2);
+  assert.equal(unsub[1], 7); // 2 byte packetId + 2 byte len + 3 byte topic
+  assert.equal(unsub[2], 0x01);
+  assert.equal(unsub[3], 0x02);
+  assert.equal(unsub[4], 0x00);
+  assert.equal(unsub[5], 0x03);
+});
+
+test('p2pProtocol: IndexedChunkReceiver handles out-of-order, duplicates, missing ranges, and multi-file splits', () => {
+  const fileA = new Uint8Array(50);
+  const fileB = new Uint8Array(0); // zero-byte file
+  const fileC = new Uint8Array(75);
+  for (let i = 0; i < fileA.length; i++) fileA[i] = (i * 7 + 3) & 0xff;
+  for (let i = 0; i < fileC.length; i++) fileC[i] = (i * 13 + 11) & 0xff;
+
+  const combined = new Uint8Array(fileA.length + fileB.length + fileC.length);
+  combined.set(fileA, 0);
+  combined.set(fileC, fileA.length);
+
+  const chunks = sliceBufferIntoChunks(combined.buffer, 32); // 4 chunks (32, 32, 32, 29)
+  assert.equal(chunks.length, 4);
+
+  const receiver = new IndexedChunkReceiver(chunks.length, [
+    { name: 'a.bin', size: 50, type: 'application/octet-stream' },
+    { name: 'empty.txt', size: 0, type: 'text/plain' },
+    { name: 'c.bin', size: 75, type: 'application/octet-stream' },
+  ]);
+
+  assert.equal(receiver.addChunk(2, new Uint8Array(chunks[2])), true);
+  assert.equal(receiver.addChunk(0, new Uint8Array(chunks[0])), true);
+  assert.equal(receiver.addChunk(2, new Uint8Array(chunks[2])), false); // duplicate
+  assert.equal(receiver.addChunk(99, new Uint8Array(chunks[0])), false); // out of bounds
+  assert.deepEqual(receiver.getMissing(3), [1]);
+  assert.deepEqual(receiver.getMissing(), [1, 3]);
+  assert.equal(receiver.isComplete(), false);
+
+  assert.equal(receiver.addChunk(3, new Uint8Array(chunks[3])), true);
+  assert.deepEqual(receiver.getMissing(), [1]);
+  assert.equal(receiver.addChunk(1, new Uint8Array(chunks[1])), true);
+  assert.equal(receiver.isComplete(), true);
+  assert.equal(receiver.bytesReceived, 125);
+
+  const files = receiver.buildFileParts();
+  assert.equal(files.length, 3);
+
+  const flatten = (parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.byteLength, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.byteLength;
+    }
+    return out;
+  };
+
+  assert.deepEqual(Array.from(flatten(files[0].parts)), Array.from(fileA));
+  assert.deepEqual(Array.from(flatten(files[1].parts)), []);
+  assert.deepEqual(Array.from(flatten(files[2].parts)), Array.from(fileC));
+
+  // Pure zero-byte transfer completes immediately
+  const zeroOnly = new IndexedChunkReceiver(0, [{ name: 'z.txt', size: 0, type: 'text/plain' }]);
+  assert.equal(zeroOnly.isComplete(), true);
+  assert.equal(zeroOnly.buildFileParts()[0].parts.length, 0);
 });

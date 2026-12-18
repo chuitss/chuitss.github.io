@@ -36,6 +36,7 @@ export type ControlFrame =
   | { kind: 'transfer-complete' };
 
 export const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB chunks for smooth RTCDataChannel streaming
+export const RELAY_CHUNK_SIZE_BYTES = 6 * 1024; // 6 KB binary -> ~8 KB base64 JSON for public MQTT brokers
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 Б';
@@ -191,5 +192,111 @@ export class IncomingFileAssembler {
 
   get bytesReceived(): number {
     return this.receivedBytesTotal;
+  }
+}
+
+/**
+ * Order- and duplicate-safe indexed chunk accumulator for MQTT relay transfers.
+ * Stores raw indexed chunks and splits the reassembled byte stream cleanly
+ * across one or more FileDescriptor boundaries (including zero-byte files).
+ */
+export class IndexedChunkReceiver {
+  public readonly totalChunks: number;
+  public readonly files: FileDescriptor[];
+  public readonly expectedTotalBytes: number;
+  private chunks = new Map<number, Uint8Array<ArrayBuffer>>();
+  private receivedBytesTotal = 0;
+
+  constructor(totalChunks: number, files: FileDescriptor[]) {
+    this.totalChunks = Math.max(0, Math.floor(totalChunks));
+    this.files = files;
+    this.expectedTotalBytes = files.reduce((sum, f) => sum + Math.max(0, f.size), 0);
+  }
+
+  /** Returns true when stored as a new chunk; false if duplicate or out of bounds. */
+  addChunk(seq: number, data: Uint8Array): boolean {
+    if (!Number.isInteger(seq) || seq < 0 || seq >= this.totalChunks) return false;
+    if (this.chunks.has(seq)) return false;
+    const copy = new Uint8Array(new ArrayBuffer(data.byteLength));
+    copy.set(data);
+    this.chunks.set(seq, copy);
+    this.receivedBytesTotal += copy.byteLength;
+    return true;
+  }
+
+  get receivedCount(): number {
+    return this.chunks.size;
+  }
+
+  get bytesReceived(): number {
+    return this.receivedBytesTotal;
+  }
+
+  getMissing(upToSeq?: number): number[] {
+    const limit =
+      upToSeq === undefined
+        ? this.totalChunks
+        : Math.max(0, Math.min(this.totalChunks, Math.floor(upToSeq)));
+    const missing: number[] = [];
+    for (let i = 0; i < limit; i++) {
+      if (!this.chunks.has(i)) missing.push(i);
+    }
+    return missing;
+  }
+
+  isComplete(): boolean {
+    if (this.expectedTotalBytes === 0) return true;
+    return this.chunks.size >= this.totalChunks;
+  }
+
+  buildFileParts(): Array<{
+    name: string;
+    size: number;
+    type: string;
+    parts: Uint8Array<ArrayBuffer>[];
+  }> {
+    const ordered: Uint8Array<ArrayBuffer>[] = [];
+    for (let i = 0; i < this.totalChunks; i++) {
+      const ch = this.chunks.get(i);
+      if (ch) ordered.push(ch);
+    }
+
+    const result: Array<{
+      name: string;
+      size: number;
+      type: string;
+      parts: Uint8Array<ArrayBuffer>[];
+    }> = [];
+
+    let chunkIdx = 0;
+    let chunkOffset = 0;
+
+    for (const file of this.files) {
+      const mime = file.type || 'application/octet-stream';
+      let remaining = Math.max(0, file.size);
+      const parts: Uint8Array<ArrayBuffer>[] = [];
+
+      while (remaining > 0 && chunkIdx < ordered.length) {
+        const cur = ordered[chunkIdx];
+        const available = cur.byteLength - chunkOffset;
+        const take = Math.min(remaining, available);
+        parts.push(cur.slice(chunkOffset, chunkOffset + take));
+        chunkOffset += take;
+        remaining -= take;
+        if (chunkOffset >= cur.byteLength) {
+          chunkIdx++;
+          chunkOffset = 0;
+        }
+      }
+
+      result.push({
+        name: file.name,
+        size: file.size,
+        type: mime,
+        parts,
+      });
+    }
+
+    return result;
   }
 }

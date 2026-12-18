@@ -8,14 +8,20 @@ export type DirectChannelMessage =
       name: string;
       platform: string;
       shortCode: string;
+      peerJsId?: string;
     }
   | {
       kind: 'direct-transfer-request';
       transferId: string;
       fromId: string;
       fromName: string;
+      fromShortCode?: string;
       files: FileDescriptor[];
       totalSize: number;
+    }
+  | {
+      kind: 'direct-transfer-ring';
+      transferId: string;
     }
   | {
       kind: 'direct-transfer-accept';
@@ -42,18 +48,28 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
+const RECONNECT_BACKOFF_MS = [3000, 6000, 12000, 20000];
+const CONNECT_TIMEOUT_MS = 6500;
+const QUEUE_TTL_MS = 8000;
+
 export class PeerDirectClient {
   private peer: Peer | null = null;
   private peerJsId = '';
-  private shortCode: string;
-  private deviceId: string;
+  private useFallbackId = false;
+  private readonly shortCode: string;
+  private readonly deviceId: string;
   private deviceName: string;
-  private platform: string;
+  private readonly platform: string;
   private closed = false;
+
+  private backoffStep = 0;
+  private reconnectTimer: number | null = null;
 
   private connsByDeviceId = new Map<string, DataConnection>();
   private deviceIdByConn = new Map<DataConnection, string>();
-  private pendingConnectTimer: number | null = null;
+  private pendingTimers = new Map<string, number>();
+  private connectingPeerIds = new Set<string>();
+  private queuedTargets = new Map<string, number>(); // peerJsId -> expiresAtMs
 
   private onReady: (shortCode: string, peerJsId: string) => void;
   private onStatusChange: (ready: boolean) => void;
@@ -62,6 +78,7 @@ export class PeerDirectClient {
     name: string;
     platform: string;
     shortCode: string;
+    peerJsId?: string;
   }) => void;
   private onPeerDisconnected: (deviceId: string) => void;
   private onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
@@ -80,6 +97,7 @@ export class PeerDirectClient {
       name: string;
       platform: string;
       shortCode: string;
+      peerJsId?: string;
     }) => void;
     onPeerDisconnected: (deviceId: string) => void;
     onMessage: (fromDeviceId: string, msg: DirectChannelMessage) => void;
@@ -98,10 +116,71 @@ export class PeerDirectClient {
     this.onBinary = opts.onBinary;
     this.onConnectIssue = opts.onConnectIssue;
 
-    this.initPeer(`chuits-p2p-${this.shortCode}`, false);
+    this.initPeer(`chuits-p2p-${this.shortCode}`);
   }
 
-  private initPeer(requestedPeerId: string, isFallbackId: boolean) {
+  private clearTargetPending(targetPeerJsId: string): void {
+    const timer = this.pendingTimers.get(targetPeerJsId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.pendingTimers.delete(targetPeerJsId);
+    }
+    this.connectingPeerIds.delete(targetPeerJsId);
+  }
+
+  private isConnUsable(conn: DataConnection | undefined): boolean {
+    if (!conn || !conn.open) return false;
+    const dc = (conn as DataConnection & { dataChannel?: RTCDataChannel }).dataChannel;
+    if (dc && dc.readyState !== 'open') return false;
+    return true;
+  }
+
+  private scheduleReconnect(forceRecreate = false): void {
+    if (this.closed || this.reconnectTimer !== null) return;
+    const delay = RECONNECT_BACKOFF_MS[Math.min(this.backoffStep, RECONNECT_BACKOFF_MS.length - 1)];
+    this.backoffStep = Math.min(this.backoffStep + 1, RECONNECT_BACKOFF_MS.length - 1);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      const peer = this.peer;
+      if (!forceRecreate && peer && !peer.destroyed && peer.disconnected) {
+        try {
+          peer.reconnect();
+          return;
+        } catch {
+          // Fall through to recreate
+        }
+      }
+      if (!peer || peer.destroyed || forceRecreate) {
+        if (peer && !peer.destroyed) {
+          try {
+            peer.destroy();
+          } catch {
+            // Ignore
+          }
+        }
+        this.peer = null;
+        this.peerJsId = '';
+        const nextId = this.useFallbackId
+          ? `chuits-p2p-${this.shortCode}-${Math.random().toString(36).slice(2, 6)}`
+          : `chuits-p2p-${this.shortCode}`;
+        this.initPeer(nextId);
+      }
+    }, delay);
+  }
+
+  private drainQueuedTargets(): void {
+    const now = Date.now();
+    const targets = Array.from(this.queuedTargets.entries());
+    this.queuedTargets.clear();
+    for (const [targetId, expiresAt] of targets) {
+      if (expiresAt > now) {
+        this.connectToPeerId(targetId);
+      }
+    }
+  }
+
+  private initPeer(requestedPeerId: string): void {
     if (this.closed) return;
 
     try {
@@ -112,55 +191,95 @@ export class PeerDirectClient {
       this.peer = peer;
 
       peer.on('open', (assignedId) => {
-        if (this.closed) {
-          peer.destroy();
+        if (this.closed || this.peer !== peer) {
+          try {
+            peer.destroy();
+          } catch {
+            // Ignore
+          }
           return;
         }
+        if (this.reconnectTimer !== null) {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.backoffStep = 0;
         this.peerJsId = assignedId;
         this.onStatusChange(true);
         this.onReady(this.shortCode, assignedId);
+        this.drainQueuedTargets();
       });
 
       peer.on('connection', (conn) => {
+        if (this.closed || this.peer !== peer) {
+          try {
+            conn.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
         this.attachConnection(conn);
       });
 
       peer.on('disconnected', () => {
+        if (this.closed || this.peer !== peer) return;
         this.onStatusChange(false);
-        if (!this.closed && !peer.destroyed) {
-          window.setTimeout(() => {
-            if (!this.closed && !peer.destroyed) {
-              try {
-                peer.reconnect();
-              } catch {
-                // Ignore
-              }
-            }
-          }, 1500);
-        }
+        this.scheduleReconnect(false);
+      });
+
+      peer.on('close', () => {
+        if (this.closed || this.peer !== peer) return;
+        this.peer = null;
+        this.peerJsId = '';
+        this.onStatusChange(false);
+        this.scheduleReconnect(true);
       });
 
       peer.on('error', (err) => {
-        if (this.closed) return;
-        if (err.type === 'unavailable-id' && !isFallbackId) {
+        if (this.closed || this.peer !== peer) return;
+
+        if (err.type === 'unavailable-id') {
           // Keep the user-visible 4-digit code unchanged and register an auxiliary PeerJS ID
-          peer.destroy();
+          this.useFallbackId = true;
+          this.peer = null;
+          this.peerJsId = '';
+          try {
+            peer.destroy();
+          } catch {
+            // Ignore
+          }
           const auxId = `chuits-p2p-${this.shortCode}-${Math.random().toString(36).slice(2, 6)}`;
-          this.initPeer(auxId, true);
+          this.initPeer(auxId);
           return;
         }
-        if (this.pendingConnectTimer) {
-          window.clearTimeout(this.pendingConnectTimer);
-          this.pendingConnectTimer = null;
-        }
+
         if (err.type === 'peer-unavailable') {
+          const match = typeof err.message === 'string'
+            ? err.message.match(/peer\s+([a-zA-Z0-9_-]+)/)
+            : null;
+          if (match?.[1]) {
+            this.clearTargetPending(match[1]);
+          }
           this.onConnectIssue('unavailable');
-        } else {
-          this.onConnectIssue('other');
+          return;
         }
+
+        if (
+          err.type === 'network' ||
+          err.type === 'server-error' ||
+          err.type === 'socket-closed' ||
+          err.type === 'socket-error' ||
+          err.type === 'disconnected'
+        ) {
+          this.onStatusChange(false);
+          this.scheduleReconnect(err.type === 'socket-closed' || err.type === 'server-error');
+        }
+        this.onConnectIssue('other');
       });
     } catch {
       this.onStatusChange(false);
+      this.scheduleReconnect(true);
     }
   }
 
@@ -168,8 +287,10 @@ export class PeerDirectClient {
     return this.peerJsId;
   }
 
-  private attachConnection(conn: DataConnection) {
+  private attachConnection(conn: DataConnection): void {
     const sendHello = () => {
+      if (conn.peer) this.clearTargetPending(conn.peer);
+      if (!this.isConnUsable(conn)) return;
       try {
         conn.send(
           JSON.stringify({
@@ -178,6 +299,7 @@ export class PeerDirectClient {
             name: this.deviceName,
             platform: this.platform,
             shortCode: this.shortCode,
+            peerJsId: this.peerJsId || undefined,
           } satisfies DirectChannelMessage)
         );
       } catch {
@@ -198,10 +320,7 @@ export class PeerDirectClient {
         try {
           const parsed = JSON.parse(payload) as DirectChannelMessage;
           if (parsed.kind === 'direct-hello') {
-            if (this.pendingConnectTimer) {
-              window.clearTimeout(this.pendingConnectTimer);
-              this.pendingConnectTimer = null;
-            }
+            if (conn.peer) this.clearTargetPending(conn.peer);
             this.deviceIdByConn.set(conn, parsed.deviceId);
             this.connsByDeviceId.set(parsed.deviceId, conn);
             this.onPeerConnected({
@@ -209,6 +328,7 @@ export class PeerDirectClient {
               name: parsed.name,
               platform: parsed.platform,
               shortCode: parsed.shortCode,
+              peerJsId: parsed.peerJsId || conn.peer,
             });
             return;
           }
@@ -239,6 +359,7 @@ export class PeerDirectClient {
     });
 
     const handleClose = () => {
+      if (conn.peer) this.clearTargetPending(conn.peer);
       const remoteId = this.deviceIdByConn.get(conn);
       this.deviceIdByConn.delete(conn);
       if (remoteId && this.connsByDeviceId.get(remoteId) === conn) {
@@ -251,45 +372,69 @@ export class PeerDirectClient {
     conn.on('error', handleClose);
   }
 
-  public connectToCode(targetCode: string) {
+  public connectToCode(targetCode: string): void {
     const clean = targetCode.replace(/\D/g, '');
     if (clean.length < 4 || clean === this.shortCode) return;
     this.connectToPeerId(`chuits-p2p-${clean}`);
   }
 
-  public connectToPeerId(targetPeerJsId: string) {
-    if (!this.peer || this.peer.destroyed || !targetPeerJsId) return;
-    if (targetPeerJsId === this.peerJsId) return;
+  public connectToPeerId(targetPeerJsId: string): void {
+    if (this.closed || !targetPeerJsId || targetPeerJsId === this.peerJsId) return;
 
-    if (this.pendingConnectTimer) {
-      window.clearTimeout(this.pendingConnectTimer);
+    // Skip if already connected to this exact PeerJS ID
+    for (const existing of this.connsByDeviceId.values()) {
+      if (existing.peer === targetPeerJsId && this.isConnUsable(existing)) {
+        return;
+      }
     }
 
-    const conn = this.peer.connect(targetPeerJsId, { reliable: true });
+    // Dedup in-flight outgoing connection attempts (prevents WebRTC glare)
+    if (this.connectingPeerIds.has(targetPeerJsId)) return;
+
+    // If PeerJS signaling isn't open yet, queue briefly and nudge reconnect
+    if (!this.peer || this.peer.destroyed || this.peer.disconnected || !this.peerJsId) {
+      this.queuedTargets.set(targetPeerJsId, Date.now() + QUEUE_TTL_MS);
+      this.ensureConnected();
+      return;
+    }
+
+    this.connectingPeerIds.add(targetPeerJsId);
+    let conn: DataConnection;
+    try {
+      conn = this.peer.connect(targetPeerJsId, { reliable: true });
+    } catch {
+      this.connectingPeerIds.delete(targetPeerJsId);
+      return;
+    }
     this.attachConnection(conn);
 
-    this.pendingConnectTimer = window.setTimeout(() => {
-      this.pendingConnectTimer = null;
-      if (this.closed || conn.open) return;
+    const timer = window.setTimeout(() => {
+      this.pendingTimers.delete(targetPeerJsId);
+      this.connectingPeerIds.delete(targetPeerJsId);
+      if (this.closed || this.isConnUsable(conn)) return;
       try {
         conn.close();
       } catch {
         // Ignore
       }
       this.onConnectIssue('timeout');
-    }, 6500);
+    }, CONNECT_TIMEOUT_MS);
+    this.pendingTimers.set(targetPeerJsId, timer);
   }
 
   public hasDirectConnection(deviceId: string): boolean {
-    const conn = this.connsByDeviceId.get(deviceId);
-    return Boolean(conn && conn.open);
+    return this.isConnUsable(this.connsByDeviceId.get(deviceId));
+  }
+
+  public isConnectionAlive(deviceId: string): boolean {
+    return this.hasDirectConnection(deviceId);
   }
 
   public sendMessage(deviceId: string, msg: DirectChannelMessage): boolean {
     const conn = this.connsByDeviceId.get(deviceId);
-    if (!conn || !conn.open) return false;
+    if (!this.isConnUsable(conn)) return false;
     try {
-      conn.send(JSON.stringify(msg));
+      conn!.send(JSON.stringify(msg));
       return true;
     } catch {
       return false;
@@ -298,9 +443,9 @@ export class PeerDirectClient {
 
   public sendBinary(deviceId: string, transferId: string, chunk: ArrayBuffer): boolean {
     const conn = this.connsByDeviceId.get(deviceId);
-    if (!conn || !conn.open) return false;
+    if (!this.isConnUsable(conn)) return false;
     try {
-      conn.send({ transferId, chunk });
+      conn!.send({ transferId, chunk });
       return true;
     } catch {
       return false;
@@ -314,20 +459,33 @@ export class PeerDirectClient {
     return conn?.dataChannel?.bufferedAmount ?? 0;
   }
 
-  public ensureConnected() {
-    if (this.peer && this.peer.disconnected && !this.peer.destroyed) {
+  public ensureConnected(): void {
+    if (this.closed) return;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.backoffStep = 0;
+    if (!this.peer || this.peer.destroyed) {
+      const nextId = this.useFallbackId
+        ? `chuits-p2p-${this.shortCode}-${Math.random().toString(36).slice(2, 6)}`
+        : `chuits-p2p-${this.shortCode}`;
+      this.initPeer(nextId);
+      return;
+    }
+    if (this.peer.disconnected) {
       try {
         this.peer.reconnect();
       } catch {
-        // Ignore
+        this.scheduleReconnect(true);
       }
     }
   }
 
-  public updateName(newName: string) {
+  public updateName(newName: string): void {
     this.deviceName = newName;
     this.connsByDeviceId.forEach((conn) => {
-      if (conn.open) {
+      if (this.isConnUsable(conn)) {
         try {
           conn.send(
             JSON.stringify({
@@ -336,6 +494,7 @@ export class PeerDirectClient {
               name: this.deviceName,
               platform: this.platform,
               shortCode: this.shortCode,
+              peerJsId: this.peerJsId || undefined,
             } satisfies DirectChannelMessage)
           );
         } catch {
@@ -345,12 +504,16 @@ export class PeerDirectClient {
     });
   }
 
-  public destroy() {
+  public destroy(): void {
     this.closed = true;
-    if (this.pendingConnectTimer) {
-      window.clearTimeout(this.pendingConnectTimer);
-      this.pendingConnectTimer = null;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    this.pendingTimers.forEach((timer) => window.clearTimeout(timer));
+    this.pendingTimers.clear();
+    this.connectingPeerIds.clear();
+    this.queuedTargets.clear();
     this.connsByDeviceId.forEach((c) => {
       try {
         c.close();
@@ -361,8 +524,10 @@ export class PeerDirectClient {
     this.connsByDeviceId.clear();
     this.deviceIdByConn.clear();
     if (this.peer) {
+      const p = this.peer;
+      this.peer = null;
       try {
-        this.peer.destroy();
+        p.destroy();
       } catch {
         // Ignore
       }

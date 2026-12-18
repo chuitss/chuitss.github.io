@@ -12,6 +12,7 @@ const __dirname = path.dirname(__filename);
 
 interface ClientConn {
   ws: WebSocket;
+  isAlive: boolean;
   roomCode: string | null;
   slotId: number | null;
   name: string;
@@ -32,6 +33,8 @@ interface GameRoom {
   lastTickMs: number;
   broadcastAccumMs: number;
   ignoreFireUntilMs: number;
+  snapshotSeq: number;
+  lastScorchCount: number;
 }
 
 const rooms = new Map<string, GameRoom>();
@@ -51,7 +54,11 @@ function generateRoomCode(): string {
 
 function sendMsg(ws: WebSocket, msg: ServerMessage): void {
   if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(msg));
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch {
+      // Ignore write error on closing socket
+    }
   }
 }
 
@@ -78,17 +85,24 @@ function clearRoomFireInputs(room: GameRoom, lockMs = 180): void {
   room.ignoreFireUntilMs = Date.now() + lockMs;
 }
 
-function buildSnapshot(arena: ArenaState, events: SimEvent[], includeMaze: boolean): NetArenaSnapshot {
+function buildSnapshot(
+  arena: ArenaState,
+  events: SimEvent[],
+  includeMaze: boolean,
+  includeScorch: boolean,
+  seq: number
+): NetArenaSnapshot {
   return {
+    seq,
     phase: arena.phase,
     roundNumber: arena.roundNumber,
     targetScore: arena.targetScore,
     mapSize: arena.mapSize,
-    maze: includeMaze ? arena.maze : undefined,
+    maze: includeMaze ? { ...arena.maze, cells: [] } : undefined,
     tanks: arena.tanks.map(({ botMemory: _bm, ...rest }) => rest),
     projectiles: arena.projectiles,
     powerups: arena.powerups,
-    scorchMarks: arena.scorchMarks,
+    scorchMarks: includeScorch ? arena.scorchMarks : undefined,
     roundTime: arena.roundTime,
     lastRoundWinnerId: arena.lastRoundWinnerId,
     matchWinnerId: arena.matchWinnerId,
@@ -157,7 +171,9 @@ function createInitialSlots(): SlotConfig[] {
 function handleMessage(conn: ClientConn, raw: string): void {
   let msg: ClientMessage;
   try {
-    msg = JSON.parse(raw) as ClientMessage;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return;
+    msg = parsed as ClientMessage;
   } catch {
     return;
   }
@@ -166,7 +182,10 @@ function handleMessage(conn: ClientConn, raw: string): void {
     leaveCurrentRoom(conn);
     const code = generateRoomCode();
     const slots = createInitialSlots();
-    const playerName = msg.playerName?.trim() || 'Игрок 1';
+    const playerName =
+      typeof msg.playerName === 'string' && msg.playerName.trim()
+        ? msg.playerName.trim().slice(0, 20)
+        : 'Игрок 1';
     slots[0].label = playerName;
 
     const room: GameRoom = {
@@ -183,6 +202,8 @@ function handleMessage(conn: ClientConn, raw: string): void {
       lastTickMs: Date.now(),
       broadcastAccumMs: 0,
       ignoreFireUntilMs: 0,
+      snapshotSeq: 0,
+      lastScorchCount: -1,
     };
     room.clients.set(0, conn);
     conn.roomCode = code;
@@ -201,6 +222,10 @@ function handleMessage(conn: ClientConn, raw: string): void {
   }
 
   if (msg.type === 'join_room') {
+    if (typeof msg.code !== 'string') {
+      sendMsg(conn.ws, { type: 'error', message: 'Неверный код комнаты' });
+      return;
+    }
     const code = msg.code.trim().toUpperCase();
     const room = rooms.get(code);
     if (!room) {
@@ -222,7 +247,10 @@ function handleMessage(conn: ClientConn, raw: string): void {
     }
 
     leaveCurrentRoom(conn);
-    const playerName = msg.playerName?.trim() || `Игрок ${targetIdx + 1}`;
+    const playerName =
+      typeof msg.playerName === 'string' && msg.playerName.trim()
+        ? msg.playerName.trim().slice(0, 20)
+        : `Игрок ${targetIdx + 1}`;
     room.slots[targetIdx] = {
       id: targetIdx,
       type: 'human',
@@ -317,7 +345,16 @@ function handleMessage(conn: ClientConn, raw: string): void {
     if (conn.slotId !== room.hostSlotId) return;
     room.arena = null;
     room.eventBuffer = [];
+    room.lastScorchCount = -1;
     broadcastRoomUpdate(room);
+    return;
+  }
+
+  if (msg.type === 'request_sync') {
+    if (room.arena) {
+      conn.lastSentRound = -1;
+      room.broadcastAccumMs = 33;
+    }
     return;
   }
 
@@ -338,11 +375,26 @@ function handleMessage(conn: ClientConn, raw: string): void {
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+
+  server.on('upgrade', (request, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    } catch {
+      return;
+    }
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    }
+  });
 
   wss.on('connection', (ws) => {
     const conn: ClientConn = {
       ws,
+      isAlive: true,
       roomCode: null,
       slotId: null,
       name: 'Игрок',
@@ -350,8 +402,17 @@ async function startServer() {
     };
     connections.set(ws, conn);
 
+    ws.on('pong', () => {
+      conn.isAlive = true;
+    });
+
     ws.on('message', (data) => {
+      conn.isAlive = true;
       handleMessage(conn, data.toString());
+    });
+
+    ws.on('error', () => {
+      // Handled safely by close event; prevents unhandled error crash
     });
 
     ws.on('close', () => {
@@ -359,6 +420,31 @@ async function startServer() {
       connections.delete(ws);
     });
   });
+
+  // 20s ping/pong heartbeat to keep idle lobby sockets alive behind proxies/NAT
+  // and terminate dead connections cleanly.
+  setInterval(() => {
+    for (const conn of connections.values()) {
+      if (!conn.isAlive) {
+        try {
+          conn.ws.terminate();
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
+      conn.isAlive = false;
+      try {
+        conn.ws.ping();
+      } catch {
+        try {
+          conn.ws.terminate();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }, 20000);
 
   // Server-authoritative 60Hz simulation tick, ~33Hz lightweight snapshot broadcast
   setInterval(() => {
@@ -391,20 +477,27 @@ async function startServer() {
 
       if (room.broadcastAccumMs >= 30 || room.eventBuffer.length > 0) {
         room.broadcastAccumMs = 0;
+        const seq = ++room.snapshotSeq;
+        const scorchChanged = room.arena.scorchMarks.length !== room.lastScorchCount;
         let fullSnap: NetArenaSnapshot | null = null;
         let deltaSnap: NetArenaSnapshot | null = null;
 
         for (const client of room.clients.values()) {
           const needsMaze = client.lastSentRound !== room.arena.roundNumber;
           if (needsMaze) {
-            if (!fullSnap) fullSnap = buildSnapshot(room.arena, room.eventBuffer, true);
+            if (!fullSnap) {
+              fullSnap = buildSnapshot(room.arena, room.eventBuffer, true, true, seq);
+            }
             sendMsg(client.ws, { type: 'arena_snapshot', state: fullSnap });
             client.lastSentRound = room.arena.roundNumber;
           } else {
-            if (!deltaSnap) deltaSnap = buildSnapshot(room.arena, room.eventBuffer, false);
+            if (!deltaSnap) {
+              deltaSnap = buildSnapshot(room.arena, room.eventBuffer, false, scorchChanged, seq);
+            }
             sendMsg(client.ws, { type: 'arena_snapshot', state: deltaSnap });
           }
         }
+        room.lastScorchCount = room.arena.scorchMarks.length;
         room.eventBuffer = [];
       }
     }

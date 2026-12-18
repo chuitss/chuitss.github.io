@@ -301,6 +301,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                     aria-label="Код комнаты"
                     value={joinCode}
                     onChange={(e) => onJoinCodeChange(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && joinCode.trim().length >= 4 && !netConnecting) {
+                        e.preventDefault();
+                        onJoinRoom();
+                      }
+                    }}
                     placeholder="КОД"
                     className="w-24 px-3 py-2 rounded-md bg-[#12171F] border border-slate-700 text-sm font-mono-tabular text-center uppercase text-slate-100 focus:outline-none focus:border-amber-500"
                   />

@@ -1,4 +1,5 @@
 import Peer, { DataConnection } from 'peerjs';
+import { MqttClusterId, MqttClusterPool } from '../services/mqttPool';
 import { createArenaState, startNextRound, stepArena } from './engine';
 import {
   ClientMessage,
@@ -22,19 +23,42 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const ROOM_PEER_PREFIX = 'chuits-tanks-';
+const HOST_READY_TIMEOUT_MS = 7000;
+const GUEST_JOIN_TIMEOUT_MS = 10000;
+const GUEST_JOIN_RETRY_MS = 900;
+const HEARTBEAT_INTERVAL_MS = 3000;
+const HOST_GUEST_TIMEOUT_MS = 15000;
+const GUEST_HOST_TIMEOUT_MS = 12000;
+const MQTT_SNAP_INTERVAL_MS = 80; // ~12.5 Hz (100% delivery on HiveMQ)
+const MQTT_INPUT_KEEPALIVE_MS = 220;
+const MAX_SEEN_MSG_IDS = 2500;
 
-interface RemoteClient {
-  key: string;
-  slotId: number;
-  lastSentRound: number;
-  send: (msg: ServerMessage) => void;
-  close?: () => void;
+const CRITICAL_EVENTS = new Set<SimEvent['type']>([
+  'shoot',
+  'tank_destroyed',
+  'round_end',
+  'powerup_pickup',
+  'shield_pickup',
+  'shield_break',
+  'missile_explode',
+]);
+
+interface WireEnvelope {
+  kind: 'c2h' | 'h2c' | 'host-closed' | 'hb' | 'upgrade_link';
+  guestId: string;
+  msgId?: string;
+  payload?: ClientMessage | ServerMessage;
 }
 
-interface BcEnvelope {
-  kind: 'c2h' | 'h2c' | 'host-closed';
+interface RemoteClient {
   guestId: string;
-  payload?: ClientMessage | ServerMessage;
+  slotId: number;
+  link: 'bc' | 'peer' | 'mqtt';
+  mqttSeen: boolean;
+  clusters: Set<MqttClusterId>;
+  lastSeenMs: number;
+  lastSentRound: number;
+  peerConn?: DataConnection;
 }
 
 function generateRoomCode(): string {
@@ -55,21 +79,35 @@ function createInitialSlots(): SlotConfig[] {
   ];
 }
 
+function topicC2H(code: string): string {
+  return `chuits-hub/tanks/v1/${code}/c2h`;
+}
+
+function topicH2C(code: string): string {
+  return `chuits-hub/tanks/v1/${code}/h2c`;
+}
+
+const r1 = (n: number): number => Math.round(n * 10) / 10;
+const r2 = (n: number): number => Math.round(n * 100) / 100;
+
 function buildSnapshot(
   arena: ArenaState,
   events: SimEvent[],
-  includeMaze: boolean
+  includeMaze: boolean,
+  includeScorch: boolean,
+  seq: number
 ): NetArenaSnapshot {
   return {
+    seq,
     phase: arena.phase,
     roundNumber: arena.roundNumber,
     targetScore: arena.targetScore,
     mapSize: arena.mapSize,
-    maze: includeMaze ? arena.maze : undefined,
+    maze: includeMaze ? { ...arena.maze, cells: [] } : undefined,
     tanks: arena.tanks.map(({ botMemory: _bm, ...rest }) => rest),
     projectiles: arena.projectiles,
     powerups: arena.powerups,
-    scorchMarks: arena.scorchMarks,
+    scorchMarks: includeScorch ? arena.scorchMarks : undefined,
     roundTime: arena.roundTime,
     lastRoundWinnerId: arena.lastRoundWinnerId,
     matchWinnerId: arena.matchWinnerId,
@@ -77,43 +115,117 @@ function buildSnapshot(
   };
 }
 
+function buildCompactSnapshot(
+  arena: ArenaState,
+  events: SimEvent[],
+  includeMaze: boolean,
+  includeScorch: boolean,
+  seq: number
+): NetArenaSnapshot {
+  return {
+    seq,
+    phase: arena.phase,
+    roundNumber: arena.roundNumber,
+    targetScore: arena.targetScore,
+    mapSize: arena.mapSize,
+    maze: includeMaze ? { ...arena.maze, cells: [] } : undefined,
+    tanks: arena.tanks.map(({ botMemory: _bm, ...t }) => ({
+      ...t,
+      x: r1(t.x),
+      y: r1(t.y),
+      angle: r2(t.angle),
+      reloadTimer: r1(t.reloadTimer),
+      fireCooldown: r1(t.fireCooldown),
+      shieldTimer: r1(t.shieldTimer),
+      invulnTimer: r1(t.invulnTimer),
+      recoil: r1(t.recoil),
+      hitFlash: r1(t.hitFlash),
+      deathTimer: r1(t.deathTimer),
+    })),
+    projectiles: arena.projectiles.map((p) => ({
+      ...p,
+      x: r1(p.x),
+      y: r1(p.y),
+      vx: r1(p.vx),
+      vy: r1(p.vy),
+      angle: r2(p.angle),
+      age: r1(p.age),
+      trail: [],
+    })),
+    powerups: arena.powerups.map((pw) => ({
+      ...pw,
+      age: r1(pw.age),
+    })),
+    scorchMarks: includeScorch ? arena.scorchMarks : undefined,
+    roundTime: r1(arena.roundTime),
+    lastRoundWinnerId: arena.lastRoundWinnerId,
+    matchWinnerId: arena.matchWinnerId,
+    events,
+  };
+}
+
 /**
- * Host-authoritative room transport backed by PeerJS + BroadcastChannel.
- * Allows online rooms in «Танки в лабиринте» to run on static hosting
- * (such as GitHub Pages) when no Node WebSocket server is available.
+ * Host-authoritative room transport backed by BroadcastChannel (same browser),
+ * PeerJS WebRTC (direct port-443 signaling), and MqttClusterPool (public MQTT
+ * relay for strict NAT / static hosting such as GitHub Pages).
  */
 export class StaticP2pRoomTransport implements RoomTransport {
-  private onMessage: (msg: ServerMessage) => void;
-  private onClose: () => void;
-  private onConnectingChange: (connecting: boolean) => void;
+  private readonly onMessage: (msg: ServerMessage) => void;
+  private readonly onClose: () => void;
+  private readonly onConnectingChange: (connecting: boolean) => void;
 
   private closed = false;
   private role: 'idle' | 'host' | 'guest' = 'idle';
   private peer: Peer | null = null;
+  private pool: MqttClusterPool | null = null;
   private bc: BroadcastChannel | null = null;
+  private seenMsgIds = new Set<string>();
+  private heartbeatTimer: number | null = null;
 
   // Host state
   private roomCode = '';
+  private hostPeerJsId = '';
+  private hostReadyEmitted = false;
+  private hostMqttReady = false;
+  private hostPeerReady = false;
+  private hostReadyTimer: number | null = null;
   private slots: SlotConfig[] = [];
   private targetScore = 5;
   private mapSize: MapSizePreset = 'medium';
-  private clients = new Map<number, RemoteClient>();
-  private clientByKey = new Map<string, RemoteClient>();
+  private clientsBySlot = new Map<number, RemoteClient>();
+  private clientsByGuestId = new Map<string, RemoteClient>();
+  private pendingGuestClusters = new Map<string, Set<MqttClusterId>>();
   private inputs: Record<number, LatchedInput> = {};
   private arena: ArenaState | null = null;
   private roundOverTimer = 0;
   private eventBuffer: SimEvent[] = [];
+  private mqttEventBuffer: SimEvent[] = [];
   private lastTickMs = 0;
   private broadcastAccumMs = 0;
+  private lastMqttSnapMs = 0;
+  private forceMqttSync = false;
   private ignoreFireUntilMs = 0;
   private tickTimer: number | null = null;
   private hostLastSentRound = -1;
+  private snapshotSeq = 0;
+  private lastScorchCount = -1;
+  private lastMqttScorchCount = -1;
 
   // Guest state
-  private guestId = `g-${Math.random().toString(36).slice(2, 8)}`;
-  private guestLink: 'none' | 'peer' | 'bc' = 'none';
+  private guestId = `g-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36).slice(-3)}`;
+  private guestLink: 'none' | 'peer' | 'bc' | 'mqtt' = 'none';
+  private guestJoined = false;
+  private guestMqttReady = false;
   private guestConn: DataConnection | null = null;
+  private guestJoinPayload: ClientMessage | null = null;
   private joinTimer: number | null = null;
+  private joinRetryTimer: number | null = null;
+  private hostLastSeenMs = 0;
+  private hostClusters = new Set<MqttClusterId>();
+  private targetHostPeerJsId = '';
+  private attemptedGuestPeerIds = new Set<string>();
+  private lastMqttInputKey = '';
+  private lastMqttInputMs = 0;
 
   constructor(opts: {
     onMessage: (msg: ServerMessage) => void;
@@ -127,6 +239,21 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
   public isOpen(): boolean {
     return !this.closed;
+  }
+
+  private makeMsgId(): string {
+    return `${this.guestId.slice(-4)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  private isDuplicateMsg(msgId?: string): boolean {
+    if (!msgId) return false;
+    if (this.seenMsgIds.has(msgId)) return true;
+    this.seenMsgIds.add(msgId);
+    if (this.seenMsgIds.size > MAX_SEEN_MSG_IDS) {
+      const first = this.seenMsgIds.values().next().value;
+      if (first) this.seenMsgIds.delete(first);
+    }
+    return false;
   }
 
   public send(msg: ClientMessage): void {
@@ -163,12 +290,12 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
   public close(): void {
     if (this.closed) return;
-    this.closed = true;
     if (this.role === 'host') {
       this.notifyHostClosed();
     } else if (this.role === 'guest') {
       this.sendToHost({ type: 'leave_room' });
     }
+    this.closed = true;
     this.resetSession(false);
   }
 
@@ -177,24 +304,49 @@ export class StaticP2pRoomTransport implements RoomTransport {
       window.clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.hostReadyTimer !== null) {
+      window.clearTimeout(this.hostReadyTimer);
+      this.hostReadyTimer = null;
+    }
     if (this.joinTimer !== null) {
       window.clearTimeout(this.joinTimer);
       this.joinTimer = null;
     }
-    this.clients.forEach((c) => {
-      try {
-        c.close?.();
-      } catch {
-        // Ignore
+    if (this.joinRetryTimer !== null) {
+      window.clearInterval(this.joinRetryTimer);
+      this.joinRetryTimer = null;
+    }
+
+    this.clientsBySlot.forEach((c) => {
+      if (c.peerConn) {
+        try {
+          c.peerConn.close();
+        } catch {
+          // Ignore
+        }
       }
     });
-    this.clients.clear();
-    this.clientByKey.clear();
+    this.clientsBySlot.clear();
+    this.clientsByGuestId.clear();
+    this.pendingGuestClusters.clear();
     this.inputs = {};
     this.arena = null;
     this.eventBuffer = [];
+    this.mqttEventBuffer = [];
     this.roomCode = '';
+    this.hostPeerJsId = '';
+    this.hostReadyEmitted = false;
+    this.hostMqttReady = false;
+    this.hostPeerReady = false;
     this.hostLastSentRound = -1;
+    this.snapshotSeq = 0;
+    this.lastScorchCount = -1;
+    this.lastMqttScorchCount = -1;
+    this.forceMqttSync = false;
 
     if (this.guestConn) {
       try {
@@ -205,6 +357,16 @@ export class StaticP2pRoomTransport implements RoomTransport {
       this.guestConn = null;
     }
     this.guestLink = 'none';
+    this.guestJoined = false;
+    this.guestMqttReady = false;
+    this.guestJoinPayload = null;
+    this.hostLastSeenMs = 0;
+    this.hostClusters.clear();
+    this.targetHostPeerJsId = '';
+    this.attemptedGuestPeerIds.clear();
+    this.lastMqttInputKey = '';
+    this.lastMqttInputMs = 0;
+    this.seenMsgIds.clear();
 
     if (this.bc) {
       try {
@@ -214,13 +376,18 @@ export class StaticP2pRoomTransport implements RoomTransport {
       }
       this.bc = null;
     }
+    if (this.pool) {
+      this.pool.destroy();
+      this.pool = null;
+    }
     if (this.peer) {
+      const p = this.peer;
+      this.peer = null;
       try {
-        this.peer.destroy();
+        p.destroy();
       } catch {
         // Ignore
       }
-      this.peer = null;
     }
 
     this.role = 'idle';
@@ -236,7 +403,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
       hostSlotId: 0,
       slots: this.slots.map((s) => ({
         ...s,
-        connected: s.type === 'human' ? s.id === 0 || this.clients.has(s.id) : false,
+        connected: s.type === 'human' ? s.id === 0 || this.clientsBySlot.has(s.id) : false,
       })),
       targetScore: this.targetScore,
       mapSize: this.mapSize,
@@ -253,22 +420,259 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.ignoreFireUntilMs = Date.now() + lockMs;
   }
 
-  private broadcastRoomUpdate(): void {
-    const summary = this.toRoomSummary();
-    this.onMessage({ type: 'room_updated', room: summary });
-    for (const client of this.clients.values()) {
-      client.send({ type: 'room_updated', room: summary });
+  private pickPreferredCluster(peerClusters: Set<MqttClusterId>): MqttClusterId | undefined {
+    const connected = this.pool?.getConnectedClusters() || [];
+    if (connected.length === 0) return undefined;
+    for (const cid of connected) {
+      if (peerClusters.has(cid)) return cid;
     }
+    return connected[0];
   }
 
-  private notifyHostClosed(): void {
-    if (this.bc) {
+  private sendToRemoteClient(
+    client: RemoteClient,
+    msg: ServerMessage,
+    reliableAllClusters = false
+  ): void {
+    const env: WireEnvelope = {
+      kind: 'h2c',
+      guestId: client.guestId,
+      msgId: this.makeMsgId(),
+      payload: msg,
+    };
+
+    if (client.link === 'bc' && this.bc) {
       try {
-        const env: BcEnvelope = { kind: 'host-closed', guestId: '*' };
         this.bc.postMessage(env);
       } catch {
         // Ignore
       }
+      return;
+    }
+
+    if (client.link === 'peer' && client.peerConn?.open) {
+      try {
+        client.peerConn.send(JSON.stringify(env));
+        return;
+      } catch {
+        // Fall through to MQTT if available
+      }
+    }
+
+    if (this.pool && this.roomCode) {
+      const serialized = JSON.stringify(env);
+      const topic = topicH2C(this.roomCode);
+      if (reliableAllClusters) {
+        this.pool.publishAll(topic, serialized);
+      } else {
+        const preferred = this.pickPreferredCluster(client.clusters);
+        if (!preferred || !this.pool.publishToCluster(preferred, topic, serialized)) {
+          this.pool.publishAll(topic, serialized);
+        }
+      }
+    }
+  }
+
+  private sendDirectEnvelope(
+    via: 'bc' | 'peer' | 'mqtt',
+    guestId: string,
+    msg: ServerMessage,
+    peerConn?: DataConnection
+  ): void {
+    const env: WireEnvelope = {
+      kind: 'h2c',
+      guestId,
+      msgId: this.makeMsgId(),
+      payload: msg,
+    };
+    if (via === 'bc' && this.bc) {
+      try {
+        this.bc.postMessage(env);
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (via === 'peer' && peerConn?.open) {
+      try {
+        peerConn.send(JSON.stringify(env));
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (this.pool && this.roomCode) {
+      this.pool.publishAll(topicH2C(this.roomCode), JSON.stringify(env));
+    }
+  }
+
+  private broadcastRoomUpdate(): void {
+    const summary = this.toRoomSummary();
+    const msg: ServerMessage = { type: 'room_updated', room: summary };
+    this.onMessage(msg);
+
+    let hasMqtt = false;
+    for (const client of this.clientsBySlot.values()) {
+      if (client.link === 'mqtt') {
+        hasMqtt = true;
+      } else {
+        this.sendToRemoteClient(client, msg, true);
+      }
+    }
+    if (hasMqtt && this.pool && this.roomCode) {
+      const env: WireEnvelope = {
+        kind: 'h2c',
+        guestId: '*',
+        msgId: this.makeMsgId(),
+        payload: msg,
+      };
+      this.pool.publishAll(topicH2C(this.roomCode), JSON.stringify(env));
+    }
+  }
+
+  private notifyHostClosed(): void {
+    const env: WireEnvelope = { kind: 'host-closed', guestId: '*', msgId: this.makeMsgId() };
+    if (this.bc) {
+      try {
+        this.bc.postMessage(env);
+      } catch {
+        // Ignore
+      }
+    }
+    const serialized = JSON.stringify(env);
+    for (const client of this.clientsBySlot.values()) {
+      if (client.peerConn?.open) {
+        try {
+          client.peerConn.send(serialized);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    if (this.pool && this.roomCode) {
+      this.pool.publishAll(topicH2C(this.roomCode), serialized);
+    }
+  }
+
+  private initHostPeer(requestedPeerId: string, attempt: number): void {
+    if (this.closed || this.role !== 'host') return;
+    try {
+      const peer = new Peer(requestedPeerId, {
+        config: { iceServers: ICE_SERVERS },
+        debug: 0,
+      });
+      this.peer = peer;
+
+      peer.on('open', (assignedId) => {
+        if (this.closed || this.peer !== peer) {
+          try {
+            peer.destroy();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        this.hostPeerJsId = assignedId;
+        this.hostPeerReady = true;
+        this.maybeFinishHostReady();
+      });
+
+      peer.on('connection', (conn) => {
+        if (this.closed || this.peer !== peer) {
+          try {
+            conn.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        conn.on('data', (raw) => {
+          if (typeof raw !== 'string') return;
+          let env: WireEnvelope;
+          try {
+            env = JSON.parse(raw) as WireEnvelope;
+          } catch {
+            return;
+          }
+          if (!env || typeof env !== 'object' || !env.guestId) return;
+          if (this.isDuplicateMsg(env.msgId)) return;
+
+          if (env.kind === 'upgrade_link') {
+            const existing = this.clientsByGuestId.get(env.guestId);
+            if (existing) {
+              existing.link = 'peer';
+              existing.peerConn = conn;
+              existing.lastSeenMs = Date.now();
+            }
+            return;
+          }
+
+          if (env.kind === 'hb') {
+            const existing = this.clientsByGuestId.get(env.guestId);
+            if (existing) existing.lastSeenMs = Date.now();
+            return;
+          }
+
+          if (env.kind === 'c2h' && env.payload) {
+            this.handleRemoteClientPayload(
+              env.guestId,
+              env.payload as ClientMessage,
+              'peer',
+              undefined,
+              conn
+            );
+          }
+        });
+
+        const handleConnDrop = () => {
+          for (const client of this.clientsByGuestId.values()) {
+            if (client.peerConn === conn) {
+              client.peerConn = undefined;
+              if (client.mqttSeen && this.pool?.hasAnyConnected()) {
+                // Seamless downgrade back to MQTT relay without dropping the player
+                client.link = 'mqtt';
+                client.lastSeenMs = Date.now();
+              } else {
+                this.removeRemoteClient(client.guestId);
+              }
+              break;
+            }
+          }
+        };
+
+        conn.on('close', handleConnDrop);
+        conn.on('error', handleConnDrop);
+      });
+
+      peer.on('error', (err) => {
+        if (this.closed || this.peer !== peer) return;
+        if (err.type === 'unavailable-id') {
+          this.peer = null;
+          try {
+            peer.destroy();
+          } catch {
+            // Ignore
+          }
+          if (!this.hostReadyEmitted && !this.hostMqttReady && attempt < 3) {
+            const ts = this.targetScore;
+            const ms = this.mapSize;
+            const name = this.slots[0]?.label;
+            this.resetSession(false);
+            this.startHost(ts, ms, name, attempt + 1);
+            return;
+          }
+          // Room code is already live on MQTT — register a bounded auxiliary PeerJS ID
+          if (attempt < 6) {
+            const auxId = `${ROOM_PEER_PREFIX}${this.roomCode}-${Math.random().toString(36).slice(2, 6)}`;
+            this.initHostPeer(auxId, attempt + 1);
+          }
+          return;
+        }
+        // Other PeerJS errors are non-fatal if MQTT relay is available;
+        // hostReadyTimer handles total failure cleanly.
+      });
+    } catch {
+      // WebRTC/PeerJS unavailable — MQTT relay remains active
     }
   }
 
@@ -288,105 +692,124 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
     const code = generateRoomCode();
     this.roomCode = code;
+    this.hostReadyEmitted = false;
+    this.hostMqttReady = false;
+    this.hostPeerReady = false;
 
-    const peer = new Peer(`${ROOM_PEER_PREFIX}${code}`, {
-      config: { iceServers: ICE_SERVERS },
-      debug: 0,
-    });
-    this.peer = peer;
+    const c2h = topicC2H(code);
 
-    let opened = false;
-    const readyTimer = window.setTimeout(() => {
-      if (opened || this.closed || this.peer !== peer) return;
-      // Still allow same-browser BroadcastChannel rooms if signaling server is slow
-      opened = true;
-      this.finishHostReady(code);
-    }, 3000);
-
-    peer.on('open', () => {
-      if (this.closed || this.peer !== peer) {
-        peer.destroy();
-        return;
-      }
-      window.clearTimeout(readyTimer);
-      if (!opened) {
-        opened = true;
-        this.finishHostReady(code);
-      }
-    });
-
-    peer.on('connection', (conn) => {
-      const key = `peer:${conn.peer}:${Math.random().toString(36).slice(2, 6)}`;
-      conn.on('data', (raw) => {
-        if (typeof raw !== 'string') return;
-        let msg: ClientMessage;
-        try {
-          msg = JSON.parse(raw) as ClientMessage;
-        } catch {
-          return;
-        }
-        this.handleRemoteClientPayload(
-          key,
-          msg,
-          (out) => {
-            if (conn.open) {
-              try {
-                conn.send(JSON.stringify(out));
-              } catch {
-                // Ignore
-              }
-            }
-          },
-          () => conn.close()
-        );
-      });
-      conn.on('close', () => this.removeRemoteClient(key));
-      conn.on('error', () => this.removeRemoteClient(key));
-    });
-
-    peer.on('error', (err) => {
-      if (this.closed || this.peer !== peer) return;
-      if (err.type === 'unavailable-id' && !opened && attempt < 5) {
-        window.clearTimeout(readyTimer);
-        peer.destroy();
-        this.peer = null;
-        this.startHost(targetScore, mapSize, playerNameRaw, attempt + 1);
-        return;
-      }
-      if (!opened) {
-        window.clearTimeout(readyTimer);
+    this.hostReadyTimer = window.setTimeout(() => {
+      this.hostReadyTimer = null;
+      if (!this.hostReadyEmitted && this.role === 'host' && !this.closed) {
         this.resetSession(false);
         this.onMessage({
           type: 'error',
           message: 'Не удалось создать онлайн-комнату. Проверьте подключение к сети.',
         });
       }
+    }, HOST_READY_TIMEOUT_MS);
+
+    // 1. MQTT relay pool (works across strict NAT & static hosting)
+    const pool = new MqttClusterPool({
+      clientPrefix: 'cht',
+      onMessage: (_topic, payload, clusterId) => {
+        if (this.closed || this.role !== 'host') return;
+        let env: WireEnvelope;
+        try {
+          env = JSON.parse(payload) as WireEnvelope;
+        } catch {
+          return;
+        }
+        if (!env || typeof env !== 'object' || !env.guestId) return;
+
+        // Track reachable clusters & liveness BEFORE msgId deduplication
+        const existing = this.clientsByGuestId.get(env.guestId);
+        if (existing) {
+          existing.clusters.add(clusterId);
+          existing.mqttSeen = true;
+          existing.lastSeenMs = Date.now();
+        } else {
+          let set = this.pendingGuestClusters.get(env.guestId);
+          if (!set) {
+            set = new Set<MqttClusterId>();
+            this.pendingGuestClusters.set(env.guestId, set);
+          }
+          set.add(clusterId);
+        }
+
+        if (this.isDuplicateMsg(env.msgId)) return;
+        if (env.kind === 'hb') return;
+        if (env.kind === 'c2h' && env.payload) {
+          this.handleRemoteClientPayload(
+            env.guestId,
+            env.payload as ClientMessage,
+            'mqtt',
+            clusterId
+          );
+        }
+      },
+      onTopicSubscribed: (_clusterId, topic) => {
+        if (this.closed || this.pool !== pool || topic !== c2h) return;
+        this.hostMqttReady = true;
+        this.maybeFinishHostReady();
+      },
     });
+    this.pool = pool;
+    pool.subscribe(c2h);
+
+    // 2. PeerJS direct link (optional low-latency upgrade / port-443 fallback)
+    this.initHostPeer(`${ROOM_PEER_PREFIX}${code}`, attempt);
   }
 
-  private finishHostReady(code: string): void {
-    if (this.closed || this.role !== 'host') return;
+  private maybeFinishHostReady(): void {
+    if (this.closed || this.role !== 'host' || this.hostReadyEmitted) return;
+    if (!this.hostMqttReady && !this.hostPeerReady) return;
+    this.hostReadyEmitted = true;
+    if (this.hostReadyTimer !== null) {
+      window.clearTimeout(this.hostReadyTimer);
+      this.hostReadyTimer = null;
+    }
+
+    const code = this.roomCode;
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         const bc = new BroadcastChannel(`${ROOM_PEER_PREFIX}${code}`);
         this.bc = bc;
         bc.onmessage = (ev) => {
-          const env = ev.data as BcEnvelope | undefined;
-          if (!env || env.kind !== 'c2h' || !env.payload) return;
-          const key = `bc:${env.guestId}`;
-          this.handleRemoteClientPayload(key, env.payload as ClientMessage, (out) => {
-            try {
-              const reply: BcEnvelope = { kind: 'h2c', guestId: env.guestId, payload: out };
-              bc.postMessage(reply);
-            } catch {
-              // Ignore
-            }
-          });
+          const env = ev.data as WireEnvelope | undefined;
+          if (!env || env.kind !== 'c2h' || !env.guestId || !env.payload) return;
+          if (this.isDuplicateMsg(env.msgId)) return;
+          this.handleRemoteClientPayload(env.guestId, env.payload as ClientMessage, 'bc');
         };
       } catch {
         this.bc = null;
       }
     }
+
+    // Periodic heartbeat to keep guests informed host is alive & drop silent MQTT guests
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.closed || this.role !== 'host') return;
+      const now = Date.now();
+      const hbEnv: WireEnvelope = { kind: 'hb', guestId: '*', msgId: this.makeMsgId() };
+      if (this.bc) {
+        try {
+          this.bc.postMessage(hbEnv);
+        } catch {
+          // Ignore
+        }
+      }
+      if (this.pool && this.roomCode) {
+        const hasMqttGuest = Array.from(this.clientsBySlot.values()).some((c) => c.link === 'mqtt');
+        if (hasMqttGuest) {
+          this.pool.publishAll(topicH2C(this.roomCode), JSON.stringify(hbEnv));
+        }
+      }
+      for (const client of Array.from(this.clientsBySlot.values())) {
+        if (client.link === 'mqtt' && now - client.lastSeenMs > HOST_GUEST_TIMEOUT_MS) {
+          this.removeRemoteClient(client.guestId);
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
 
     this.onConnectingChange(false);
     this.onMessage({
@@ -394,84 +817,120 @@ export class StaticP2pRoomTransport implements RoomTransport {
       code,
       playerSlotId: 0,
       room: this.toRoomSummary(),
+      peerJsId: this.hostPeerJsId || undefined,
     });
   }
 
   private handleRemoteClientPayload(
-    key: string,
+    guestId: string,
     msg: ClientMessage,
-    sendFn: (out: ServerMessage) => void,
-    closeFn?: () => void
+    via: 'bc' | 'peer' | 'mqtt',
+    clusterId?: MqttClusterId,
+    peerConn?: DataConnection
   ): void {
     if (this.role !== 'host') return;
 
     if (msg.type === 'join_room') {
-      const existing = this.clientByKey.get(key);
+      const existing = this.clientsByGuestId.get(guestId);
       if (existing) {
-        sendFn({
-          type: 'room_joined',
-          code: this.roomCode,
-          playerSlotId: existing.slotId,
-          room: this.toRoomSummary(),
-        });
+        existing.lastSeenMs = Date.now();
+        if (clusterId) existing.clusters.add(clusterId);
+        if (via === 'mqtt') existing.mqttSeen = true;
+        if (via === 'peer' && peerConn) {
+          existing.link = 'peer';
+          existing.peerConn = peerConn;
+        } else if (via === 'bc') {
+          existing.link = 'bc';
+        }
+        this.sendToRemoteClient(
+          existing,
+          {
+            type: 'room_joined',
+            code: this.roomCode,
+            playerSlotId: existing.slotId,
+            room: this.toRoomSummary(),
+            peerJsId: this.hostPeerJsId || undefined,
+          },
+          true
+        );
         return;
       }
+
       if (this.arena) {
-        sendFn({ type: 'error', message: 'Матч в этой комнате уже идёт' });
+        this.sendDirectEnvelope(via, guestId, { type: 'error', message: 'Матч в этой комнате уже идёт' }, peerConn);
         return;
       }
+
       let targetIdx = this.slots.findIndex((s) => s.type === 'empty');
       if (targetIdx === -1) {
         targetIdx = this.slots.findIndex((s) => s.type === 'bot');
       }
       if (targetIdx === -1) {
-        sendFn({ type: 'error', message: 'В комнате нет свободных мест (макс. 4)' });
+        this.sendDirectEnvelope(via, guestId, { type: 'error', message: 'В комнате нет свободных мест (макс. 4)' }, peerConn);
         return;
       }
 
-      const name = msg.playerName?.trim() || `Игрок ${targetIdx + 1}`;
+      const name =
+        typeof msg.playerName === 'string' && msg.playerName.trim()
+          ? msg.playerName.trim().slice(0, 20)
+          : `Игрок ${targetIdx + 1}`;
       this.slots[targetIdx] = {
         id: targetIdx,
         type: 'human',
         label: name,
         connected: true,
       };
-      const client: RemoteClient = {
-        key,
-        slotId: targetIdx,
-        lastSentRound: -1,
-        send: sendFn,
-        close: closeFn,
-      };
-      this.clients.set(targetIdx, client);
-      this.clientByKey.set(key, client);
 
-      sendFn({
-        type: 'room_joined',
-        code: this.roomCode,
-        playerSlotId: targetIdx,
-        room: this.toRoomSummary(),
-      });
+      const clusters = this.pendingGuestClusters.get(guestId) || new Set<MqttClusterId>();
+      if (clusterId) clusters.add(clusterId);
+      this.pendingGuestClusters.delete(guestId);
+
+      const client: RemoteClient = {
+        guestId,
+        slotId: targetIdx,
+        link: via,
+        mqttSeen: via === 'mqtt' || clusters.size > 0,
+        clusters,
+        lastSeenMs: Date.now(),
+        lastSentRound: -1,
+        peerConn,
+      };
+      this.clientsBySlot.set(targetIdx, client);
+      this.clientsByGuestId.set(guestId, client);
+
+      this.sendToRemoteClient(
+        client,
+        {
+          type: 'room_joined',
+          code: this.roomCode,
+          playerSlotId: targetIdx,
+          room: this.toRoomSummary(),
+          peerJsId: this.hostPeerJsId || undefined,
+        },
+        true
+      );
       this.broadcastRoomUpdate();
       return;
     }
 
-    const client = this.clientByKey.get(key);
+    const client = this.clientsByGuestId.get(guestId);
     if (!client) return;
+    client.lastSeenMs = Date.now();
+    if (clusterId) client.clusters.add(clusterId);
 
     if (msg.type === 'leave_room') {
-      this.removeRemoteClient(key);
+      this.removeRemoteClient(guestId);
       return;
     }
 
     this.handleHostMessage(client.slotId, msg);
   }
 
-  private removeRemoteClient(key: string): void {
-    const client = this.clientByKey.get(key);
+  private removeRemoteClient(guestId: string): void {
+    const client = this.clientsByGuestId.get(guestId);
     if (!client) return;
-    this.clientByKey.delete(key);
-    this.clients.delete(client.slotId);
+    this.clientsByGuestId.delete(guestId);
+    this.clientsBySlot.delete(client.slotId);
     delete this.inputs[client.slotId];
 
     if (!this.arena) {
@@ -496,7 +955,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
       if (slotId !== 0 || this.arena) return;
       const idx = msg.slotIndex;
       if (idx < 0 || idx >= 4) return;
-      if (this.slots[idx].type === 'human' && (idx === 0 || this.clients.has(idx))) return;
+      if (this.slots[idx].type === 'human' && (idx === 0 || this.clientsBySlot.has(idx))) return;
       this.slots[idx] = {
         id: idx,
         type: msg.mode,
@@ -532,10 +991,15 @@ export class StaticP2pRoomTransport implements RoomTransport {
       );
       this.roundOverTimer = 0;
       this.eventBuffer = [];
+      this.mqttEventBuffer = [];
       this.lastTickMs = Date.now();
       this.broadcastAccumMs = 33;
+      this.lastMqttSnapMs = 0;
+      this.forceMqttSync = true;
+      this.lastScorchCount = -1;
+      this.lastMqttScorchCount = -1;
       this.hostLastSentRound = -1;
-      for (const c of this.clients.values()) c.lastSentRound = -1;
+      for (const c of this.clientsBySlot.values()) c.lastSentRound = -1;
       this.clearFireInputs(180);
       this.broadcastRoomUpdate();
       this.ensureHostTickLoop();
@@ -547,9 +1011,13 @@ export class StaticP2pRoomTransport implements RoomTransport {
       startNextRound(this.arena, undefined, true);
       this.roundOverTimer = 0;
       this.eventBuffer = [];
+      this.mqttEventBuffer = [];
       this.broadcastAccumMs = 33;
+      this.forceMqttSync = true;
+      this.lastScorchCount = -1;
+      this.lastMqttScorchCount = -1;
       this.hostLastSentRound = -1;
-      for (const c of this.clients.values()) c.lastSentRound = -1;
+      for (const c of this.clientsBySlot.values()) c.lastSentRound = -1;
       this.clearFireInputs(180);
       return;
     }
@@ -558,6 +1026,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
       if (slotId !== 0) return;
       this.arena = null;
       this.eventBuffer = [];
+      this.mqttEventBuffer = [];
       if (this.tickTimer !== null) {
         window.clearInterval(this.tickTimer);
         this.tickTimer = null;
@@ -566,16 +1035,27 @@ export class StaticP2pRoomTransport implements RoomTransport {
       return;
     }
 
+    if (msg.type === 'request_sync') {
+      if (!this.arena) return;
+      const client = this.clientsBySlot.get(slotId);
+      if (client) {
+        client.lastSentRound = -1;
+        this.broadcastAccumMs = 33;
+        if (client.link === 'mqtt') this.forceMqttSync = true;
+      }
+      return;
+    }
+
     if (msg.type === 'input') {
       const prev = this.inputs[slotId];
       const allowFire = Date.now() >= this.ignoreFireUntilMs;
       this.inputs[slotId] = {
-        forward: msg.forward,
-        backward: msg.backward,
-        left: msg.left,
-        right: msg.right,
+        forward: Boolean(msg.forward),
+        backward: Boolean(msg.backward),
+        left: Boolean(msg.left),
+        right: Boolean(msg.right),
         fireJustPressed: allowFire ? Boolean(prev?.fireJustPressed || msg.fireJustPressed) : false,
-        fireHeld: allowFire ? msg.fireHeld : false,
+        fireHeld: allowFire ? Boolean(msg.fireHeld) : false,
       };
     }
   }
@@ -597,6 +1077,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
         }
         if (this.arena.events.length > 0) {
           this.eventBuffer.push(...this.arena.events);
+          this.mqttEventBuffer.push(...this.arena.events);
         }
       } else if (this.arena.phase === 'round_over') {
         this.roundOverTimer += dt;
@@ -605,22 +1086,31 @@ export class StaticP2pRoomTransport implements RoomTransport {
           startNextRound(this.arena, undefined, false);
           this.clearFireInputs(180);
           this.hostLastSentRound = -1;
-          for (const c of this.clients.values()) c.lastSentRound = -1;
+          for (const c of this.clientsBySlot.values()) c.lastSentRound = -1;
           this.broadcastAccumMs = 33;
+          this.forceMqttSync = true;
+          this.lastScorchCount = -1;
+          this.lastMqttScorchCount = -1;
         }
       }
 
       if (this.broadcastAccumMs >= 30 || this.eventBuffer.length > 0) {
         this.broadcastAccumMs = 0;
+        const seq = ++this.snapshotSeq;
+        const scorchChanged = this.arena.scorchMarks.length !== this.lastScorchCount;
         let fullSnap: NetArenaSnapshot | null = null;
         let deltaSnap: NetArenaSnapshot | null = null;
 
         const getSnap = (needsMaze: boolean) => {
           if (needsMaze) {
-            if (!fullSnap) fullSnap = buildSnapshot(this.arena!, this.eventBuffer, true);
+            if (!fullSnap) {
+              fullSnap = buildSnapshot(this.arena!, this.eventBuffer, true, true, seq);
+            }
             return fullSnap;
           }
-          if (!deltaSnap) deltaSnap = buildSnapshot(this.arena!, this.eventBuffer, false);
+          if (!deltaSnap) {
+            deltaSnap = buildSnapshot(this.arena!, this.eventBuffer, false, scorchChanged, seq);
+          }
           return deltaSnap;
         };
 
@@ -628,14 +1118,258 @@ export class StaticP2pRoomTransport implements RoomTransport {
         this.onMessage({ type: 'arena_snapshot', state: getSnap(hostNeedsMaze) });
         this.hostLastSentRound = this.arena.roundNumber;
 
-        for (const client of this.clients.values()) {
+        for (const client of this.clientsBySlot.values()) {
+          if (client.link === 'mqtt') continue;
           const needsMaze = client.lastSentRound !== this.arena.roundNumber;
-          client.send({ type: 'arena_snapshot', state: getSnap(needsMaze) });
+          this.sendToRemoteClient(client, { type: 'arena_snapshot', state: getSnap(needsMaze) });
           client.lastSentRound = this.arena.roundNumber;
         }
+        this.lastScorchCount = this.arena.scorchMarks.length;
         this.eventBuffer = [];
       }
+
+      // Broadcast compact ~12 Hz snapshot to MQTT relay guests (single shared frame)
+      if (this.pool && this.roomCode) {
+        const mqttClients: RemoteClient[] = [];
+        let anyNeedsMaze = false;
+        for (const client of this.clientsBySlot.values()) {
+          if (client.link === 'mqtt') {
+            mqttClients.push(client);
+            if (client.lastSentRound !== this.arena.roundNumber) {
+              anyNeedsMaze = true;
+            }
+          }
+        }
+
+        if (mqttClients.length > 0) {
+          const hasCritical = this.mqttEventBuffer.some((e) => CRITICAL_EVENTS.has(e.type));
+          if (
+            anyNeedsMaze ||
+            hasCritical ||
+            this.forceMqttSync ||
+            now - this.lastMqttSnapMs >= MQTT_SNAP_INTERVAL_MS
+          ) {
+            this.lastMqttSnapMs = now;
+            this.forceMqttSync = false;
+            const mqttScorchChanged = this.arena.scorchMarks.length !== this.lastMqttScorchCount;
+            const compact = buildCompactSnapshot(
+              this.arena,
+              this.mqttEventBuffer,
+              anyNeedsMaze,
+              anyNeedsMaze || mqttScorchChanged,
+              ++this.snapshotSeq
+            );
+            this.lastMqttScorchCount = this.arena.scorchMarks.length;
+            this.mqttEventBuffer = [];
+
+            const env: WireEnvelope = {
+              kind: 'h2c',
+              guestId: '*',
+              msgId: this.makeMsgId(),
+              payload: { type: 'arena_snapshot', state: compact },
+            };
+            const serialized = JSON.stringify(env);
+            const topic = topicH2C(this.roomCode);
+
+            if (anyNeedsMaze || hasCritical) {
+              // Flush critical events & round mazes across all connected clusters
+              this.pool.publishAll(topic, serialized);
+            } else {
+              const targetClusters = new Set<MqttClusterId>();
+              for (const client of mqttClients) {
+                const pref = this.pickPreferredCluster(client.clusters);
+                if (pref) targetClusters.add(pref);
+              }
+              if (targetClusters.size === 0) {
+                this.pool.publishAll(topic, serialized);
+              } else {
+                targetClusters.forEach((cid) => this.pool?.publishToCluster(cid, topic, serialized));
+              }
+            }
+
+            for (const client of mqttClients) {
+              client.lastSentRound = this.arena.roundNumber;
+            }
+          }
+        } else if (this.mqttEventBuffer.length > 0) {
+          this.mqttEventBuffer = [];
+        }
+      }
     }, 16);
+  }
+
+  private tryConnectGuestPeer(targetPeerJsId: string): void {
+    if (this.closed || this.role !== 'guest' || !targetPeerJsId) return;
+    if (this.guestLink === 'bc' || this.guestLink === 'peer') return;
+    if (!this.peer || this.peer.destroyed || this.peer.disconnected) return;
+    if (this.attemptedGuestPeerIds.has(targetPeerJsId)) return;
+    this.attemptedGuestPeerIds.add(targetPeerJsId);
+
+    let conn: DataConnection;
+    try {
+      conn = this.peer.connect(targetPeerJsId, { reliable: true });
+    } catch {
+      return;
+    }
+
+    conn.on('open', () => {
+      if (this.closed || this.role !== 'guest' || this.guestLink === 'bc') {
+        try {
+          conn.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      this.guestConn = conn;
+      if (this.guestJoined) {
+        // Seamless background upgrade from MQTT to direct PeerJS
+        this.guestLink = 'peer';
+        try {
+          conn.send(
+            JSON.stringify({
+              kind: 'upgrade_link',
+              guestId: this.guestId,
+              msgId: this.makeMsgId(),
+            } satisfies WireEnvelope)
+          );
+        } catch {
+          // Ignore
+        }
+      } else if (this.guestJoinPayload) {
+        try {
+          conn.send(
+            JSON.stringify({
+              kind: 'c2h',
+              guestId: this.guestId,
+              msgId: this.makeMsgId(),
+              payload: this.guestJoinPayload,
+            } satisfies WireEnvelope)
+          );
+        } catch {
+          // Ignore
+        }
+      }
+    });
+
+    conn.on('data', (raw) => {
+      if (typeof raw !== 'string') return;
+      let env: WireEnvelope;
+      try {
+        env = JSON.parse(raw) as WireEnvelope;
+      } catch {
+        return;
+      }
+      this.handleGuestEnvelope(env, 'peer');
+    });
+
+    const handleDrop = () => {
+      if (this.guestConn === conn) {
+        this.guestConn = null;
+      }
+      if (this.role === 'guest' && this.guestLink === 'peer') {
+        if (this.guestMqttReady && this.pool?.hasAnyConnected()) {
+          // Seamless downgrade to MQTT relay
+          this.guestLink = 'mqtt';
+          this.hostLastSeenMs = Date.now();
+          this.sendToHost({ type: 'request_sync' });
+        } else {
+          this.resetSession(true);
+        }
+      }
+    };
+
+    conn.on('close', handleDrop);
+    conn.on('error', handleDrop);
+  }
+
+  private handleGuestEnvelope(
+    env: WireEnvelope | undefined,
+    via: 'bc' | 'peer' | 'mqtt',
+    clusterId?: MqttClusterId
+  ): void {
+    if (!env || typeof env !== 'object' || this.closed || this.role !== 'guest') return;
+    if (env.guestId !== this.guestId && env.guestId !== '*') return;
+
+    if (clusterId) {
+      this.hostClusters.add(clusterId);
+    }
+    this.hostLastSeenMs = Date.now();
+
+    if (this.isDuplicateMsg(env.msgId)) return;
+
+    if (env.kind === 'host-closed') {
+      if (this.guestJoined) {
+        this.resetSession(true);
+      }
+      return;
+    }
+
+    if (env.kind === 'hb') return;
+    if (env.kind !== 'h2c' || !env.payload) return;
+
+    const msg = env.payload as ServerMessage;
+
+    if (msg.type === 'room_joined') {
+      if (!this.guestJoined) {
+        this.guestJoined = true;
+        this.guestLink = via;
+        this.hostLastSeenMs = Date.now();
+        if (this.joinTimer !== null) {
+          window.clearTimeout(this.joinTimer);
+          this.joinTimer = null;
+        }
+        if (this.joinRetryTimer !== null) {
+          window.clearInterval(this.joinRetryTimer);
+          this.joinRetryTimer = null;
+        }
+        if (via === 'bc') {
+          if (this.pool) {
+            this.pool.destroy();
+            this.pool = null;
+          }
+          if (this.peer) {
+            try {
+              this.peer.destroy();
+            } catch {
+              // Ignore
+            }
+            this.peer = null;
+          }
+        } else {
+          this.heartbeatTimer = window.setInterval(() => {
+            if (this.closed || this.role !== 'guest' || !this.guestJoined) return;
+            if (this.guestLink === 'mqtt') {
+              if (this.pool && this.roomCode) {
+                const hb: WireEnvelope = { kind: 'hb', guestId: this.guestId, msgId: this.makeMsgId() };
+                this.pool.publishAll(topicC2H(this.roomCode), JSON.stringify(hb));
+              }
+              if (Date.now() - this.hostLastSeenMs > GUEST_HOST_TIMEOUT_MS) {
+                this.resetSession(true);
+              }
+            }
+          }, HEARTBEAT_INTERVAL_MS);
+        }
+        this.onConnectingChange(false);
+        this.onMessage(msg);
+      }
+
+      if (msg.peerJsId && via !== 'bc' && this.guestLink !== 'peer') {
+        this.targetHostPeerJsId = msg.peerJsId;
+        this.tryConnectGuestPeer(msg.peerJsId);
+      }
+      return;
+    }
+
+    if (msg.type === 'error' && !this.guestJoined) {
+      this.resetSession(false);
+      this.onMessage(msg);
+      return;
+    }
+
+    if (this.guestJoined) {
+      this.onMessage(msg);
+    }
   }
 
   private startGuest(rawCode: string, playerName?: string): void {
@@ -648,19 +1382,58 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.role = 'guest';
     this.roomCode = code;
     this.guestLink = 'none';
+    this.guestJoined = false;
+    this.guestMqttReady = false;
     this.onConnectingChange(true);
 
     const joinPayload: ClientMessage = { type: 'join_room', code, playerName };
+    this.guestJoinPayload = joinPayload;
+
+    const c2h = topicC2H(code);
+    const h2c = topicH2C(code);
+
+    const sendJoinAttempt = (onlyCluster?: MqttClusterId) => {
+      if (this.closed || this.role !== 'guest' || this.guestJoined) return;
+      const env: WireEnvelope = {
+        kind: 'c2h',
+        guestId: this.guestId,
+        msgId: this.makeMsgId(),
+        payload: joinPayload,
+      };
+      if (!onlyCluster && this.bc) {
+        try {
+          this.bc.postMessage(env);
+        } catch {
+          // Ignore
+        }
+      }
+      const serialized = JSON.stringify(env);
+      if (!onlyCluster && this.guestConn?.open) {
+        try {
+          this.guestConn.send(serialized);
+        } catch {
+          // Ignore
+        }
+      }
+      if (this.pool) {
+        if (onlyCluster) {
+          this.pool.publishToCluster(onlyCluster, c2h, serialized);
+        } else {
+          this.pool.publishAll(c2h, serialized);
+        }
+      }
+    };
 
     this.joinTimer = window.setTimeout(() => {
-      if (this.guestLink === 'none' && this.role === 'guest') {
+      this.joinTimer = null;
+      if (!this.guestJoined && this.role === 'guest' && !this.closed) {
         this.resetSession(false);
         this.onMessage({
           type: 'error',
-          message: 'Комната не найдена или прямое подключение заблокировано сетью',
+          message: 'Комната не найдена. Проверьте код и подключение к сети.',
         });
       }
-    }, 7000);
+    }, GUEST_JOIN_TIMEOUT_MS);
 
     // 1. Same-browser instant link via BroadcastChannel
     if (typeof BroadcastChannel !== 'undefined') {
@@ -668,124 +1441,114 @@ export class StaticP2pRoomTransport implements RoomTransport {
         const bc = new BroadcastChannel(`${ROOM_PEER_PREFIX}${code}`);
         this.bc = bc;
         bc.onmessage = (ev) => {
-          const env = ev.data as BcEnvelope | undefined;
-          if (!env) return;
-          if (env.kind === 'host-closed' && this.guestLink === 'bc') {
-            this.resetSession(true);
-            return;
-          }
-          if (env.kind !== 'h2c' || env.guestId !== this.guestId || !env.payload) return;
-          const msg = env.payload as ServerMessage;
-          if (this.guestLink === 'none' && msg.type === 'room_joined') {
-            this.guestLink = 'bc';
-            if (this.joinTimer !== null) {
-              window.clearTimeout(this.joinTimer);
-              this.joinTimer = null;
-            }
-            if (this.peer) {
-              try {
-                this.peer.destroy();
-              } catch {
-                // Ignore
-              }
-              this.peer = null;
-            }
-            this.onConnectingChange(false);
-          }
-          if (this.guestLink === 'bc' || msg.type === 'error') {
-            if (msg.type === 'error' && this.guestLink === 'none') {
-              this.resetSession(false);
-            }
-            this.onMessage(msg);
-          }
+          this.handleGuestEnvelope(ev.data as WireEnvelope | undefined, 'bc');
         };
-        const out: BcEnvelope = { kind: 'c2h', guestId: this.guestId, payload: joinPayload };
-        bc.postMessage(out);
       } catch {
         this.bc = null;
       }
     }
 
-    // 2. Cross-device link via PeerJS
-    const peer = new Peer({
-      config: { iceServers: ICE_SERVERS },
-      debug: 0,
-    });
-    this.peer = peer;
-
-    peer.on('open', () => {
-      if (this.closed || this.peer !== peer || this.guestLink === 'bc') return;
-      const conn = peer.connect(`${ROOM_PEER_PREFIX}${code}`, { reliable: true });
-      this.guestConn = conn;
-
-      conn.on('open', () => {
-        if (this.guestLink === 'bc') {
-          conn.close();
-          return;
-        }
-        conn.send(JSON.stringify(joinPayload));
-      });
-
-      conn.on('data', (raw) => {
-        if (typeof raw !== 'string') return;
-        let msg: ServerMessage;
+    // 2. Cross-network MQTT relay link
+    const pool = new MqttClusterPool({
+      clientPrefix: 'chg',
+      onMessage: (_topic, payload, clusterId) => {
+        let env: WireEnvelope;
         try {
-          msg = JSON.parse(raw) as ServerMessage;
+          env = JSON.parse(payload) as WireEnvelope;
         } catch {
           return;
         }
-        if (this.guestLink === 'none' && msg.type === 'room_joined') {
-          this.guestLink = 'peer';
-          if (this.joinTimer !== null) {
-            window.clearTimeout(this.joinTimer);
-            this.joinTimer = null;
-          }
-          if (this.bc) {
-            try {
-              this.bc.close();
-            } catch {
-              // Ignore
-            }
-            this.bc = null;
-          }
-          this.onConnectingChange(false);
+        this.handleGuestEnvelope(env, 'mqtt', clusterId);
+      },
+      onTopicSubscribed: (clusterId, topic) => {
+        if (this.closed || this.pool !== pool || topic !== h2c) return;
+        this.guestMqttReady = true;
+        if (!this.guestJoined) {
+          sendJoinAttempt(clusterId);
         }
-        if (this.guestLink === 'peer' || msg.type === 'error') {
-          if (msg.type === 'error' && this.guestLink === 'none') {
-            this.resetSession(false);
-          }
-          this.onMessage(msg);
-        }
-      });
-
-      conn.on('close', () => {
-        if (this.guestLink === 'peer') {
-          this.resetSession(true);
-        }
-      });
+      },
     });
+    this.pool = pool;
+    pool.subscribe(h2c);
 
-    peer.on('error', () => {
-      // Unified joinTimer reports error if BroadcastChannel did not connect either
-    });
+    // 3. Cross-device PeerJS direct link (races alongside MQTT, upgrades in background)
+    try {
+      const peer = new Peer({
+        config: { iceServers: ICE_SERVERS },
+        debug: 0,
+      });
+      this.peer = peer;
+      peer.on('open', () => {
+        if (this.closed || this.peer !== peer) return;
+        this.tryConnectGuestPeer(this.targetHostPeerJsId || `${ROOM_PEER_PREFIX}${code}`);
+      });
+      peer.on('error', () => {
+        // Unified joinTimer reports failure only if BC and MQTT also fail
+      });
+    } catch {
+      // PeerJS unavailable — BC/MQTT handle joining
+    }
+
+    sendJoinAttempt();
+    this.joinRetryTimer = window.setInterval(() => sendJoinAttempt(), GUEST_JOIN_RETRY_MS);
   }
 
   private sendToHost(msg: ClientMessage): void {
-    if (this.guestLink === 'peer' && this.guestConn?.open) {
+    const env: WireEnvelope = {
+      kind: 'c2h',
+      guestId: this.guestId,
+      msgId: this.makeMsgId(),
+      payload: msg,
+    };
+
+    if (this.guestLink === 'bc' && this.bc) {
       try {
-        this.guestConn.send(JSON.stringify(msg));
+        this.bc.postMessage(env);
       } catch {
         // Ignore
       }
       return;
     }
-    if (this.guestLink === 'bc' && this.bc) {
+
+    if (this.guestLink === 'peer' && this.guestConn?.open) {
       try {
-        const env: BcEnvelope = { kind: 'c2h', guestId: this.guestId, payload: msg };
-        this.bc.postMessage(env);
+        this.guestConn.send(JSON.stringify(env));
+        if (
+          (msg.type === 'leave_room' || msg.type === 'request_sync') &&
+          this.pool &&
+          this.roomCode
+        ) {
+          this.pool.publishAll(topicC2H(this.roomCode), JSON.stringify(env));
+        }
+        return;
       } catch {
-        // Ignore
+        // Fall through to MQTT
       }
     }
+
+    if (!this.pool || !this.roomCode) return;
+    const topic = topicC2H(this.roomCode);
+
+    if (msg.type === 'input') {
+      const key = `${msg.forward ? 1 : 0}${msg.backward ? 1 : 0}${msg.left ? 1 : 0}${msg.right ? 1 : 0}${msg.fireHeld ? 1 : 0}`;
+      const now = Date.now();
+      if (
+        !msg.fireJustPressed &&
+        key === this.lastMqttInputKey &&
+        now - this.lastMqttInputMs < MQTT_INPUT_KEEPALIVE_MS
+      ) {
+        return;
+      }
+      this.lastMqttInputKey = key;
+      this.lastMqttInputMs = now;
+      const serialized = JSON.stringify(env);
+      const pref = this.pickPreferredCluster(this.hostClusters);
+      if (!pref || !this.pool.publishToCluster(pref, topic, serialized)) {
+        this.pool.publishAll(topic, serialized);
+      }
+      return;
+    }
+
+    this.pool.publishAll(topic, JSON.stringify(env));
   }
 }
