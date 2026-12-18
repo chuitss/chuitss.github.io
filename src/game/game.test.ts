@@ -3,15 +3,20 @@ import assert from 'node:assert/strict';
 import {
   createArenaState,
   MINIGUN_AMMO,
+  MINIGUN_BULLET_LIFETIME,
   MINIGUN_BULLET_RADIUS,
+  MINIGUN_BULLET_SPEED,
   POWERUP_MIN_TANK_DIST,
   SHIELD_DURATION,
   spawnPowerup,
+  STANDARD_BULLET_LIFETIME,
   STANDARD_BULLET_RADIUS,
+  STANDARD_BULLET_SPEED,
   STANDARD_FIRE_COOLDOWN,
   STANDARD_MAX_AMMO,
   STANDARD_RELOAD_TIME,
   stepArena,
+  TANK_FORWARD_SPEED,
 } from './engine';
 import { generateMaze } from './maze';
 import { circleIntersectsRect } from './physics';
@@ -335,4 +340,33 @@ test('bot waits 0.5s after round start before acting and detects ricochet bank s
   const active = computeBotInput(bot, state, 0.016);
   const acted = active.forward || active.left || active.right || active.fireJustPressed;
   assert.equal(acted, true);
+});
+
+test('standard and minigun bullets stay faster than tanks and expire within bounded lifetime', () => {
+  assert.ok(STANDARD_BULLET_SPEED > TANK_FORWARD_SPEED);
+  assert.ok(MINIGUN_BULLET_SPEED > STANDARD_BULLET_SPEED);
+  assert.ok(STANDARD_BULLET_LIFETIME <= 4.5);
+  assert.ok(MINIGUN_BULLET_LIFETIME <= 2.5);
+
+  const state = createArenaState(makeTwoTankConfig(), 808);
+  state.maze.walls = [];
+  const p1 = state.tanks[0];
+  p1.x = 100;
+  p1.y = 100;
+  p1.angle = 0;
+  state.tanks[1].x = 700;
+  state.tanks[1].y = 500;
+
+  stepArena(state, { [p1.id]: { forward: false, backward: false, left: false, right: false, fireJustPressed: true } }, 0.016);
+  assert.equal(state.projectiles.length, 1);
+
+  for (let i = 0; i < Math.floor((STANDARD_BULLET_LIFETIME - 0.1) / 0.05); i++) {
+    stepArena(state, {}, 0.05);
+  }
+  assert.equal(state.projectiles.length, 1);
+
+  for (let i = 0; i < 6; i++) {
+    stepArena(state, {}, 0.05);
+  }
+  assert.equal(state.projectiles.length, 0);
 });

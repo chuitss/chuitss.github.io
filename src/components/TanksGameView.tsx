@@ -90,6 +90,22 @@ function hasAutostartParam(): boolean {
   return Boolean(hashQuery && new URLSearchParams(hashQuery).get('autostart') === '1');
 }
 
+const PLAYER_NAME_STORAGE_KEY = 'chuits_tanks_player_name';
+const DEFAULT_PLAYER_NAME = 'Командир';
+
+function getInitialPlayerName(): string {
+  if (typeof window === 'undefined') return DEFAULT_PLAYER_NAME;
+  try {
+    const saved = window.localStorage.getItem(PLAYER_NAME_STORAGE_KEY);
+    if (saved && saved.trim()) {
+      return saved.trim().slice(0, 14);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_PLAYER_NAME;
+}
+
 function isStaticOnlyHost(): boolean {
   if (typeof window === 'undefined') return false;
   return window.location.hostname.endsWith('.github.io');
@@ -106,7 +122,21 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
   const [muted, setMuted] = useState<boolean>(soundEngine.isMuted());
 
   // Online room state
-  const [playerName, setPlayerName] = useState<string>('Командир');
+  const [playerName, setPlayerName] = useState<string>(getInitialPlayerName);
+  const handlePlayerNameChange = useCallback((nextName: string) => {
+    const clamped = nextName.slice(0, 14);
+    setPlayerName(clamped);
+    try {
+      const trimmed = clamped.trim();
+      if (trimmed) {
+        window.localStorage.setItem(PLAYER_NAME_STORAGE_KEY, trimmed);
+      } else {
+        window.localStorage.removeItem(PLAYER_NAME_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
   const [joinCode, setJoinCode] = useState<string>('');
   const [room, setRoom] = useState<RoomSummary | null>(null);
   const [localSlotId, setLocalSlotId] = useState<number | null>(null);
@@ -924,7 +954,7 @@ export const TanksGameView: React.FC<TanksGameViewProps> = ({ onExit }) => {
           }}
           onStartLocal={handleStartLocal}
           playerName={playerName}
-          onPlayerNameChange={setPlayerName}
+          onPlayerNameChange={handlePlayerNameChange}
           joinCode={joinCode}
           onJoinCodeChange={setJoinCode}
           room={room}

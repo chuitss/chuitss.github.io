@@ -23,15 +23,15 @@ import {
 export const STANDARD_MAX_AMMO = 4;
 export const STANDARD_FIRE_COOLDOWN = 0.12;
 export const STANDARD_RELOAD_TIME = 1.75;
-export const STANDARD_BULLET_SPEED = 315;
+export const STANDARD_BULLET_SPEED = 230;
 export const STANDARD_BULLET_RADIUS = 4.4;
-export const STANDARD_BULLET_LIFETIME = 7.0;
+export const STANDARD_BULLET_LIFETIME = 4.0;
 
 export const MINIGUN_AMMO = 24;
 export const MINIGUN_FIRE_COOLDOWN = 0.075;
-export const MINIGUN_BULLET_SPEED = 425;
+export const MINIGUN_BULLET_SPEED = 320;
 export const MINIGUN_BULLET_RADIUS = 2.5;
-export const MINIGUN_BULLET_LIFETIME = 3.2;
+export const MINIGUN_BULLET_LIFETIME = 2.2;
 
 export const MISSILE_SPEED = 235;
 export const MISSILE_TURN_SPEED = 4.8;
