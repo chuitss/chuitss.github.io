@@ -155,6 +155,25 @@ export function getRtcConfiguration(iceServers?: RTCIceServer[]): RTCConfigurati
 
 let cachedIceServers: { servers: RTCIceServer[]; expiresAt: number } | null = null;
 let inflightIceFetch: Promise<RTCIceServer[]> | null = null;
+export type TurnLoadStatus = 'none' | 'configured' | 'loaded' | 'error';
+let lastTurnLoadStatus: TurnLoadStatus = 'none';
+
+function hasTurnEntry(servers: RTCIceServer[]): boolean {
+  return servers.some((s) => {
+    const list = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return list.some((u) => /^turns?:/i.test(String(u).trim()));
+  });
+}
+
+export function getTurnStatus(): TurnLoadStatus {
+  const cfg = readViteEnv();
+  const staticHasTurn = hasTurnEntry(buildStaticIceServers(cfg));
+  const hasCredUrl = Boolean(cfg.turnCredentialUrl && /^https?:\/\//i.test(cfg.turnCredentialUrl.trim()));
+  if (lastTurnLoadStatus === 'loaded' || staticHasTurn) return 'loaded';
+  if (lastTurnLoadStatus === 'error') return 'error';
+  if (hasCredUrl) return 'configured';
+  return 'none';
+}
 
 function isValidIceServer(entry: unknown): entry is RTCIceServer {
   if (!entry || typeof entry !== 'object') return false;
@@ -245,14 +264,22 @@ export async function loadIceServers(): Promise<RTCIceServer[]> {
         signal: controller.signal,
         headers: { Accept: 'application/json' },
       });
-      if (!res.ok) return base;
+      if (!res.ok) {
+        lastTurnLoadStatus = 'error';
+        return base;
+      }
       const json: unknown = await res.json();
       const { servers: fetched, ttlSeconds } = parseIceServersResponse(json);
-      if (fetched.length === 0) return base;
+      if (fetched.length === 0) {
+        lastTurnLoadStatus = 'error';
+        return base;
+      }
       const merged = [...base, ...fetched];
+      lastTurnLoadStatus = hasTurnEntry(fetched) ? 'loaded' : 'error';
       cachedIceServers = { servers: merged, expiresAt: Date.now() + ttlSeconds * 1000 };
       return merged;
     } catch {
+      lastTurnLoadStatus = 'error';
       return base;
     } finally {
       clearTimeout(timer);

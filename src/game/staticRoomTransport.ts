@@ -58,6 +58,7 @@ interface WireEnvelope {
   kind: 'c2h' | 'h2c' | 'host-closed' | 'hb' | 'upgrade_link';
   guestId: string;
   msgId?: string;
+  peerJsId?: string;
   payload?: ClientMessage | ServerMessage;
 }
 
@@ -231,6 +232,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private hostVisHandler: (() => void) | null = null;
   private hostLastSentRound = -1;
   private snapshotSeq = 0;
+  private mqttSnapshotSeq = 0;
   private lastScorchCount = -1;
   private lastMqttScorchCount = -1;
 
@@ -502,6 +504,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.hostPeerReady = false;
     this.hostLastSentRound = -1;
     this.snapshotSeq = 0;
+    this.mqttSnapshotSeq = 0;
     this.lastScorchCount = -1;
     this.lastMqttScorchCount = -1;
     this.forceMqttSync = false;
@@ -754,6 +757,16 @@ export class StaticP2pRoomTransport implements RoomTransport {
         this.hostPeerJsId = assignedId;
         this.hostPeerReady = true;
         this.maybeFinishHostReady();
+        // Advertise PeerJS ID immediately to any guests already connected via MQTT
+        if (this.hostReadyEmitted && this.pool && this.roomCode && this.clientsByGuestId.size > 0) {
+          const hbEnv: WireEnvelope = {
+            kind: 'hb',
+            guestId: '*',
+            msgId: this.makeMsgId(),
+            peerJsId: assignedId,
+          };
+          this.pool.publishAll(topicH2C(this.roomCode), JSON.stringify(hbEnv));
+        }
       });
 
       peer.on('connection', (conn) => {
@@ -978,7 +991,12 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.heartbeatTimer = window.setInterval(() => {
       if (this.closed || this.role !== 'host') return;
       const now = Date.now();
-      const hbEnv: WireEnvelope = { kind: 'hb', guestId: '*', msgId: this.makeMsgId() };
+      const hbEnv: WireEnvelope = {
+        kind: 'hb',
+        guestId: '*',
+        msgId: this.makeMsgId(),
+        peerJsId: this.hostPeerJsId || undefined,
+      };
       if (this.bc) {
         try {
           this.bc.postMessage(hbEnv);
@@ -1368,7 +1386,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
               this.mqttEventBuffer,
               anyNeedsMaze,
               anyNeedsMaze || mqttScorchChanged,
-              ++this.snapshotSeq
+              ++this.mqttSnapshotSeq
             );
             this.lastMqttScorchCount = this.arena.scorchMarks.length;
             this.mqttEventBuffer = [];
@@ -1595,7 +1613,13 @@ export class StaticP2pRoomTransport implements RoomTransport {
       return;
     }
 
-    if (env.kind === 'hb') return;
+    if (env.kind === 'hb') {
+      if (env.peerJsId && via !== 'bc' && this.guestLink !== 'peer') {
+        this.targetHostPeerJsId = env.peerJsId;
+        this.tryConnectGuestPeer(env.peerJsId);
+      }
+      return;
+    }
     if (env.kind !== 'h2c' || !env.payload) return;
 
     const msg = env.payload as ServerMessage;

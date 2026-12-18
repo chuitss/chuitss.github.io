@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Activity, ChevronDown, ChevronUp } from 'lucide-react';
-import { NetworkDiagnostics } from '../config/network';
+import { getTurnStatus, NetworkDiagnostics } from '../config/network';
 import { formatBytesCompact, formatSpeedBps } from '../utils/diagnostics';
 
 interface NetworkDiagnosticsPanelProps {
@@ -10,6 +10,13 @@ interface NetworkDiagnosticsPanelProps {
   defaultOpen?: boolean;
   showTransferFields?: boolean;
 }
+
+const TURN_STATUS_LABELS: Record<ReturnType<typeof getTurnStatus>, string> = {
+  loaded: 'OK',
+  configured: 'Ожидание',
+  error: 'Ошибка',
+  none: 'Не задан',
+};
 
 export const NetworkDiagnosticsPanel: React.FC<NetworkDiagnosticsPanelProps> = ({
   diagnostics,
@@ -38,12 +45,13 @@ export const NetworkDiagnosticsPanel: React.FC<NetworkDiagnosticsPanelProps> = (
     diagnostics.chunksTotal !== null && diagnostics.chunksTotal >= 0
       ? `${diagnostics.chunksSent ?? 0} / ${diagnostics.chunksAcked ?? 0} / ${diagnostics.chunksTotal}`
       : 'N/A';
+  const turnLabel = TURN_STATUS_LABELS[getTurnStatus()];
 
   return (
     <div
       data-testid="network-diagnostics"
       className={`rounded-lg border border-zinc-800/90 bg-zinc-950/90 text-zinc-200 ${
-        compact ? 'text-[11px]' : 'text-xs'
+        compact ? 'text-[11px] min-w-[290px]' : 'text-xs'
       }`}
     >
       <button
@@ -68,15 +76,16 @@ export const NetworkDiagnosticsPanel: React.FC<NetworkDiagnosticsPanelProps> = (
           data-testid="network-diagnostics-body"
           className="border-t border-zinc-800/80 px-3 py-2 grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 font-mono"
         >
-          <DiagRow label="Транспорт" value={diagnostics.transport} />
+          <DiagRow label="Канал" value={diagnostics.transport} />
           <DiagRow label="Тип" value={diagnostics.connectionType} />
           <DiagRow label="ICE" value={diagnostics.iceState} />
-          <DiagRow label="RTT (ping)" value={rttLabel} />
-          <DiagRow label="Средний RTT" value={avgRttLabel} />
+          <DiagRow label="RTT" value={rttLabel} />
+          <DiagRow label="Средн." value={avgRttLabel} />
           <DiagRow label="Потери" value={lossLabel} />
-          <DiagRow label="Проп. кадры" value={skippedLabel} />
+          <DiagRow label="Пропуски" value={skippedLabel} />
           <DiagRow label="Буфер" value={bufferLabel} />
-          <DiagRow label="Переподкл." value={String(diagnostics.reconnectCount)} />
+          <DiagRow label="Повторы" value={String(diagnostics.reconnectCount)} />
+          <DiagRow label="TURN" value={turnLabel} />
           {showTransferFields && (
             <>
               <DiagRow label="Отправка" value={formatSpeedBps(diagnostics.sendSpeedBps)} />
@@ -102,7 +111,7 @@ const DiagRow: React.FC<{ label: string; value: string; className?: string }> = 
   className = '',
 }) => (
   <div className={`flex items-baseline justify-between gap-2 min-w-0 ${className}`}>
-    <span className="text-zinc-500 font-sans truncate">{label}</span>
+    <span className="text-zinc-500 font-sans whitespace-nowrap">{label}</span>
     <span className="text-zinc-100 shrink-0">{value}</span>
   </div>
 );
