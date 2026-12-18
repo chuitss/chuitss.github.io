@@ -1,5 +1,10 @@
 import Peer, { DataConnection } from 'peerjs';
-import { createEmptyDiagnostics, loadIceServers, NetworkDiagnostics } from '../config/network';
+import {
+  createEmptyDiagnostics,
+  getRtcConfiguration,
+  loadIceServers,
+  NetworkDiagnostics,
+} from '../config/network';
 import { MqttClusterId, MqttClusterPool } from '../services/mqttPool';
 import { extractWebRtcStats, RollingRtt } from '../utils/diagnostics';
 import { createArenaState, startNextRound, stepArena } from './engine';
@@ -241,7 +246,10 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private hostLastSeenMs = 0;
   private hostClusters = new Set<MqttClusterId>();
   private targetHostPeerJsId = '';
-  private attemptedGuestPeerIds = new Set<string>();
+  private guestPeerDialing = false;
+  private guestPeerAttempts = 0;
+  private guestPeerDialTimer: number | null = null;
+  private guestPeerRetryTimer: number | null = null;
   private lastMqttInputKey = '';
   private lastMqttInputMs = 0;
 
@@ -513,7 +521,16 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.hostLastSeenMs = 0;
     this.hostClusters.clear();
     this.targetHostPeerJsId = '';
-    this.attemptedGuestPeerIds.clear();
+    this.guestPeerDialing = false;
+    this.guestPeerAttempts = 0;
+    if (this.guestPeerDialTimer !== null) {
+      window.clearTimeout(this.guestPeerDialTimer);
+      this.guestPeerDialTimer = null;
+    }
+    if (this.guestPeerRetryTimer !== null) {
+      window.clearTimeout(this.guestPeerRetryTimer);
+      this.guestPeerRetryTimer = null;
+    }
     this.lastMqttInputKey = '';
     this.lastMqttInputMs = 0;
     this.seenMsgIds.clear();
@@ -720,7 +737,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     if (this.closed || this.role !== 'host') return;
     try {
       const peer = new Peer(requestedPeerId, {
-        config: { iceServers: this.iceServers.length > 0 ? this.iceServers : undefined },
+        config: getRtcConfiguration(this.iceServers),
         debug: 0,
       });
       this.peer = peer;
@@ -765,6 +782,13 @@ export class StaticP2pRoomTransport implements RoomTransport {
               existing.link = 'peer';
               existing.peerConn = conn;
               existing.lastSeenMs = Date.now();
+              if (this.arena) {
+                existing.lastSentRound = -1;
+              }
+              this.sendToRemoteClient(existing, {
+                type: 'room_updated',
+                room: this.toRoomSummary(),
+              }, true);
             }
             return;
           }
@@ -1414,21 +1438,62 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.tickTimer = window.setInterval(runTick, 16);
   }
 
+  private scheduleGuestPeerRetry(targetPeerJsId: string): void {
+    if (this.closed || this.role !== 'guest') return;
+    if (this.guestLink === 'bc' || this.guestLink === 'peer') return;
+    if (this.guestPeerAttempts >= 4) return;
+    if (this.guestPeerRetryTimer !== null) return;
+    this.guestPeerRetryTimer = window.setTimeout(() => {
+      this.guestPeerRetryTimer = null;
+      this.tryConnectGuestPeer(this.targetHostPeerJsId || targetPeerJsId);
+    }, 5000);
+  }
+
   private tryConnectGuestPeer(targetPeerJsId: string): void {
     if (this.closed || this.role !== 'guest' || !targetPeerJsId) return;
     if (this.guestLink === 'bc' || this.guestLink === 'peer') return;
     if (!this.peer || this.peer.destroyed || this.peer.disconnected) return;
-    if (this.attemptedGuestPeerIds.has(targetPeerJsId)) return;
-    this.attemptedGuestPeerIds.add(targetPeerJsId);
+    if (this.guestPeerDialing) return;
+    if (this.guestPeerAttempts >= 4) return;
+
+    this.guestPeerDialing = true;
+    this.guestPeerAttempts += 1;
 
     let conn: DataConnection;
     try {
       conn = this.peer.connect(targetPeerJsId, { reliable: true });
     } catch {
+      this.guestPeerDialing = false;
+      this.scheduleGuestPeerRetry(targetPeerJsId);
       return;
     }
 
+    if (this.guestPeerDialTimer !== null) {
+      window.clearTimeout(this.guestPeerDialTimer);
+    }
+    this.guestPeerDialTimer = window.setTimeout(() => {
+      this.guestPeerDialTimer = null;
+      if (!conn.open) {
+        this.guestPeerDialing = false;
+        try {
+          conn.close();
+        } catch {
+          // Ignore
+        }
+        this.scheduleGuestPeerRetry(targetPeerJsId);
+      }
+    }, 8000);
+
     conn.on('open', () => {
+      if (this.guestPeerDialTimer !== null) {
+        window.clearTimeout(this.guestPeerDialTimer);
+        this.guestPeerDialTimer = null;
+      }
+      if (this.guestPeerRetryTimer !== null) {
+        window.clearTimeout(this.guestPeerRetryTimer);
+        this.guestPeerRetryTimer = null;
+      }
+      this.guestPeerDialing = false;
       if (this.closed || this.role !== 'guest' || this.guestLink === 'bc') {
         try {
           conn.close();
@@ -1438,6 +1503,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
         return;
       }
       this.guestConn = conn;
+      this.guestPeerAttempts = 0;
       if (this.guestJoined) {
         // Seamless background upgrade from MQTT to direct PeerJS
         this.guestLink = 'peer';
@@ -1480,18 +1546,26 @@ export class StaticP2pRoomTransport implements RoomTransport {
     });
 
     const handleDrop = () => {
+      if (this.guestPeerDialTimer !== null) {
+        window.clearTimeout(this.guestPeerDialTimer);
+        this.guestPeerDialTimer = null;
+      }
+      this.guestPeerDialing = false;
       if (this.guestConn === conn) {
         this.guestConn = null;
       }
       if (this.role === 'guest' && this.guestLink === 'peer') {
         if (this.guestMqttReady && this.pool?.hasAnyConnected()) {
-          // Seamless downgrade to MQTT relay
+          // Seamless downgrade to MQTT relay and allow future P2P re-upgrade
           this.guestLink = 'mqtt';
           this.hostLastSeenMs = Date.now();
           this.sendToHost({ type: 'request_sync' });
+          this.scheduleGuestPeerRetry(targetPeerJsId);
         } else {
           this.resetSession(true);
         }
+      } else if (this.role === 'guest' && this.guestLink === 'mqtt') {
+        this.scheduleGuestPeerRetry(targetPeerJsId);
       }
     };
 
@@ -1570,6 +1644,19 @@ export class StaticP2pRoomTransport implements RoomTransport {
               }
               if (Date.now() - this.hostLastSeenMs > GUEST_HOST_TIMEOUT_MS) {
                 this.resetSession(true);
+              }
+            } else if (this.guestLink === 'peer') {
+              if (Date.now() - this.hostLastSeenMs > GUEST_HOST_TIMEOUT_MS) {
+                if (this.guestMqttReady && this.pool?.hasAnyConnected()) {
+                  this.guestLink = 'mqtt';
+                  this.hostLastSeenMs = Date.now();
+                  this.sendToHost({ type: 'request_sync' });
+                  if (this.targetHostPeerJsId) {
+                    this.scheduleGuestPeerRetry(this.targetHostPeerJsId);
+                  }
+                } else {
+                  this.resetSession(true);
+                }
               }
             }
           }, HEARTBEAT_INTERVAL_MS);
@@ -1709,7 +1796,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
       this.iceServers = servers;
       try {
         const peer = new Peer({
-          config: { iceServers: servers.length > 0 ? servers : undefined },
+          config: getRtcConfiguration(servers),
           debug: 0,
         });
         this.peer = peer;

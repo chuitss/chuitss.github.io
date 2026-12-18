@@ -1,6 +1,6 @@
 import Peer, { DataConnection } from 'peerjs';
 import { FileDescriptor, FileProtocolMessage } from '../utils/p2pProtocol';
-import { loadIceServers } from '../config/network';
+import { getRtcConfiguration, loadIceServers } from '../config/network';
 import { extractWebRtcStats, WebRtcStatsSnapshot } from '../utils/diagnostics';
 
 export type DirectChannelMessage =
@@ -202,7 +202,7 @@ export class PeerDirectClient {
 
     try {
       const peer = new Peer(requestedPeerId, {
-        config: { iceServers: this.iceServers.length > 0 ? this.iceServers : undefined },
+        config: getRtcConfiguration(this.iceServers),
         debug: 0,
       });
       this.peer = peer;
