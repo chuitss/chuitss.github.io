@@ -55,8 +55,9 @@ const CLUSTER_CONFIGS: ClusterConfig[] = [
   },
 ];
 
-const RECONNECT_BACKOFF_MS = [1500, 3000, 6000, 10000];
-const CONNECT_TIMEOUT_MS = 9000;
+const RECONNECT_BACKOFF_MS = [250, 1500, 3000, 6000, 10000];
+// Leave time for the alternate endpoint within the file handshake deadline.
+const CONNECT_TIMEOUT_MS = 6000;
 const PING_INTERVAL_MS = 20000;
 const PONG_TIMEOUT_MS = 8000;
 const WAKE_PONG_TIMEOUT_MS = 5000;
@@ -301,7 +302,7 @@ export class MqttClusterPool {
           // Ignore
         }
       }
-    }, CONNECT_TIMEOUT_MS);
+    }, slot.backoffStep > 0 ? 11000 : CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
       if (this.closed || slot.ws !== ws) {
@@ -407,8 +408,7 @@ export class MqttClusterPool {
       slot.confirmedTopics.clear();
       this.clearSlotTimers(slot);
       if (wasConnected) {
-        // Prefer primary (usually lower-RTT) mirror again instead of staying stuck on a fallback mirror
-        slot.urlIndex = 0;
+        // Retry the last working endpoint first, then rotate on failure.
         if (ev && ev.code && ev.code !== 1000 && !slot.lastError) {
           slot.lastError = `Close ${ev.code}`;
         }

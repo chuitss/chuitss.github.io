@@ -41,8 +41,9 @@ export type ControlFrame =
   | { kind: 'transfer-complete' };
 
 // Unified chunk sizes per transport
-export const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KiB for WebRTC / PeerJS / BroadcastChannel
 export const RELAY_CHUNK_SIZE_BYTES = 8 * 1024; // 8 KiB binary (~10.7 KB base64 JSON) for public MQTT brokers
+// Preserve offsets and ACK indices when a direct transfer resumes over MQTT.
+export const CHUNK_SIZE_BYTES = RELAY_CHUNK_SIZE_BYTES;
 
 // Security / sanity limits for peer-supplied metadata
 export const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB per file
@@ -445,6 +446,7 @@ interface UnifiedFileSlot {
   type: string;
   chunkSize: number;
   totalChunks: number;
+  firstMissing: number;
   chunks: Map<number, Uint8Array<ArrayBuffer>>;
   receivedBytes: number;
   expectedSha256: string | null;
@@ -470,6 +472,7 @@ export class UnifiedFileReceiver {
         f.size <= 0
           ? 0
           : Math.max(1, f.totalChunks || computeTotalChunks(f.size, f.chunkSize || CHUNK_SIZE_BYTES)),
+      firstMissing: 0,
       chunks: new Map(),
       receivedBytes: 0,
       expectedSha256: f.sha256 ?? null,
@@ -510,6 +513,7 @@ export class UnifiedFileReceiver {
     const copy = new Uint8Array(new ArrayBuffer(view.byteLength));
     copy.set(view);
     slot.chunks.set(chunkIndex, copy);
+    while (slot.chunks.has(slot.firstMissing)) slot.firstMissing++;
     slot.receivedBytes += copy.byteLength;
     this.totalReceivedBytes += copy.byteLength;
     return true;
@@ -525,7 +529,7 @@ export class UnifiedFileReceiver {
     const slot = this.getSlot(fileIndex);
     if (!slot) return [];
     const missing: number[] = [];
-    for (let i = 0; i < slot.totalChunks; i++) {
+    for (let i = slot.firstMissing; i < slot.totalChunks; i++) {
       if (!slot.chunks.has(i)) {
         missing.push(i);
         if (missing.length >= limit) break;

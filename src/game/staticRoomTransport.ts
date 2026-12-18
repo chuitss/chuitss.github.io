@@ -59,6 +59,7 @@ interface WireEnvelope {
   guestId: string;
   msgId?: string;
   peerJsId?: string;
+  failedConnectionId?: string;
   payload?: ClientMessage | ServerMessage;
 }
 
@@ -232,6 +233,9 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private hostVisHandler: (() => void) | null = null;
   private hostLastSentRound = -1;
   private snapshotSeq = 0;
+  private snapshotSource?: RemoteClient['link'];
+  private snapshotOffset = 0;
+  private lastGuestSeq = 0;
   private mqttSnapshotSeq = 0;
   private lastScorchCount = -1;
   private lastMqttScorchCount = -1;
@@ -241,6 +245,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
   private guestLink: 'none' | 'peer' | 'bc' | 'mqtt' = 'none';
   private guestJoined = false;
   private guestMqttReady = false;
+  private failedConnectionId?: string;
   private guestConn: DataConnection | null = null;
   private guestJoinPayload: ClientMessage | null = null;
   private joinTimer: number | null = null;
@@ -504,6 +509,8 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.hostPeerReady = false;
     this.hostLastSentRound = -1;
     this.snapshotSeq = 0;
+    this.snapshotSource = undefined;
+    this.snapshotOffset = this.lastGuestSeq = 0;
     this.mqttSnapshotSeq = 0;
     this.lastScorchCount = -1;
     this.lastMqttScorchCount = -1;
@@ -522,6 +529,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.guestMqttReady = false;
     this.guestJoinPayload = null;
     this.hostLastSeenMs = 0;
+    this.failedConnectionId = undefined;
     this.hostClusters.clear();
     this.targetHostPeerJsId = '';
     this.guestPeerDialing = false;
@@ -827,9 +835,11 @@ export class StaticP2pRoomTransport implements RoomTransport {
           for (const client of this.clientsByGuestId.values()) {
             if (client.peerConn === conn) {
               client.peerConn = undefined;
-              if (client.mqttSeen && this.pool?.hasAnyConnected()) {
+              if (this.pool?.hasAnyConnected()) {
                 // Seamless downgrade back to MQTT relay without dropping the player
                 client.link = 'mqtt';
+                client.lastSentRound = -1;
+                this.forceMqttSync = true;
                 client.lastSeenMs = Date.now();
               } else {
                 this.removeRemoteClient(client.guestId);
@@ -937,6 +947,17 @@ export class StaticP2pRoomTransport implements RoomTransport {
         }
 
         if (this.isDuplicateMsg(env.msgId)) return;
+        // A half-open data channel can stay open on the host. Only retire
+        // the connection identified by the guest, never a later upgrade.
+        if (existing?.link === 'peer' && env.failedConnectionId &&
+            existing.peerConn?.connectionId === env.failedConnectionId) {
+          const stale = existing.peerConn;
+          existing.peerConn = undefined;
+          existing.link = 'mqtt';
+          existing.lastSentRound = -1;
+          this.forceMqttSync = true;
+          stale.close();
+        }
         if (env.kind === 'hb') return;
         if (env.kind === 'c2h' && env.payload) {
           this.handleRemoteClientPayload(
@@ -1471,12 +1492,14 @@ export class StaticP2pRoomTransport implements RoomTransport {
     if (this.closed || this.role !== 'guest' || !targetPeerJsId) return;
     if (this.guestLink === 'bc' || this.guestLink === 'peer') return;
     if (!this.peer || this.peer.destroyed || this.peer.disconnected) return;
-    if (this.guestPeerDialing) return;
+    if (this.guestPeerDialing || this.guestConn?.open) return;
     if (this.guestPeerAttempts >= 4) return;
 
     this.guestPeerDialing = true;
     this.guestPeerAttempts += 1;
 
+    const owner = this.peer;
+    let retired = false;
     let conn: DataConnection;
     try {
       conn = this.peer.connect(targetPeerJsId, { reliable: true });
@@ -1492,6 +1515,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     this.guestPeerDialTimer = window.setTimeout(() => {
       this.guestPeerDialTimer = null;
       if (!conn.open) {
+        retired = true;
         this.guestPeerDialing = false;
         try {
           conn.close();
@@ -1503,6 +1527,10 @@ export class StaticP2pRoomTransport implements RoomTransport {
     }, 8000);
 
     conn.on('open', () => {
+      if (retired || owner !== this.peer) {
+        conn.close();
+        return;
+      }
       if (this.guestPeerDialTimer !== null) {
         window.clearTimeout(this.guestPeerDialTimer);
         this.guestPeerDialTimer = null;
@@ -1521,6 +1549,8 @@ export class StaticP2pRoomTransport implements RoomTransport {
         return;
       }
       this.guestConn = conn;
+      this.failedConnectionId = undefined;
+      this.hostLastSeenMs = Date.now();
       this.guestPeerAttempts = 0;
       if (this.guestJoined) {
         // Seamless background upgrade from MQTT to direct PeerJS
@@ -1560,16 +1590,19 @@ export class StaticP2pRoomTransport implements RoomTransport {
       } catch {
         return;
       }
-      this.handleGuestEnvelope(env, 'peer');
+      if (this.guestConn === conn) this.handleGuestEnvelope(env, 'peer');
     });
 
     const handleDrop = () => {
+      if (retired || owner !== this.peer || (this.guestConn && this.guestConn !== conn)) return;
+      retired = true;
       if (this.guestPeerDialTimer !== null) {
         window.clearTimeout(this.guestPeerDialTimer);
         this.guestPeerDialTimer = null;
       }
       this.guestPeerDialing = false;
       if (this.guestConn === conn) {
+        this.failedConnectionId = conn.connectionId;
         this.guestConn = null;
       }
       if (this.role === 'guest' && this.guestLink === 'peer') {
@@ -1602,7 +1635,8 @@ export class StaticP2pRoomTransport implements RoomTransport {
     if (clusterId) {
       this.hostClusters.add(clusterId);
     }
-    this.hostLastSeenMs = Date.now();
+    // MQTT broadcasts for other players must not mask a dead peer.
+    if (this.guestLink !== 'peer' || via === 'peer') this.hostLastSeenMs = Date.now();
 
     if (this.isDuplicateMsg(env.msgId)) return;
 
@@ -1635,7 +1669,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     if (msg.type === 'room_joined') {
       if (!this.guestJoined) {
         this.guestJoined = true;
-        this.guestLink = via;
+        this.guestLink = via === 'mqtt' && this.guestConn?.open ? 'peer' : via;
         this.hostLastSeenMs = Date.now();
         if (this.joinTimer !== null) {
           window.clearTimeout(this.joinTimer);
@@ -1663,7 +1697,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
             if (this.closed || this.role !== 'guest' || !this.guestJoined) return;
             if (this.guestLink === 'mqtt') {
               if (this.pool && this.roomCode) {
-                const hb: WireEnvelope = { kind: 'hb', guestId: this.guestId, msgId: this.makeMsgId() };
+                const hb: WireEnvelope = { kind: 'hb', failedConnectionId: this.failedConnectionId, guestId: this.guestId, msgId: this.makeMsgId() };
                 this.pool.publishAll(topicC2H(this.roomCode), JSON.stringify(hb));
               }
               if (Date.now() - this.hostLastSeenMs > GUEST_HOST_TIMEOUT_MS) {
@@ -1672,7 +1706,11 @@ export class StaticP2pRoomTransport implements RoomTransport {
             } else if (this.guestLink === 'peer') {
               if (Date.now() - this.hostLastSeenMs > GUEST_HOST_TIMEOUT_MS) {
                 if (this.guestMqttReady && this.pool?.hasAnyConnected()) {
+                  const stale = this.guestConn;
+                  this.failedConnectionId = stale?.connectionId;
+                  this.guestConn = null;
                   this.guestLink = 'mqtt';
+                  stale?.close();
                   this.hostLastSeenMs = Date.now();
                   this.sendToHost({ type: 'request_sync' });
                   if (this.targetHostPeerJsId) {
@@ -1711,6 +1749,20 @@ export class StaticP2pRoomTransport implements RoomTransport {
     }
 
     if (this.guestJoined) {
+      if (msg.type === 'arena_snapshot') {
+        // Peers and relay guests share a room but receive different frame rates.
+        // Ignore broadcasts for other routes and rebase once per handover.
+        if (via !== this.guestLink) return;
+        const seq = msg.state.seq;
+        if (seq !== undefined) {
+          if (this.snapshotSource !== via) {
+            this.snapshotOffset = this.lastGuestSeq + 1 - seq;
+            this.snapshotSource = via;
+          }
+          msg.state.seq = seq + this.snapshotOffset;
+          this.lastGuestSeq = Math.max(this.lastGuestSeq, msg.state.seq);
+        }
+      }
       this.onMessage(msg);
     }
   }
@@ -1842,6 +1894,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
 
   private sendToHost(msg: ClientMessage): void {
     const env: WireEnvelope = {
+      failedConnectionId: this.failedConnectionId,
       kind: 'c2h',
       guestId: this.guestId,
       msgId: this.makeMsgId(),

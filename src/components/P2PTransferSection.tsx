@@ -1234,6 +1234,7 @@ export const P2PTransferSection: React.FC = () => {
             let pacingMs = 35;
             const WINDOW = 4;
             let inWindow = 0;
+            let windowAck = state.ackSeq;
 
             for (let cIdx = 0; cIdx < desc.totalChunks; cIdx++) {
               if (isAborted() || state.transferAckReceived) return;
@@ -1264,8 +1265,9 @@ export const P2PTransferSection: React.FC = () => {
 
               if (inWindow >= WINDOW) {
                 inWindow = 0;
-                const prevAck = state.ackSeq;
-                const woke = await waitForSenderAck(state, prevAck, 1800, isAborted);
+                // The ACK may arrive while pacing the last chunk.
+                const woke = state.ackSeq !== windowAck || await waitForSenderAck(state, windowAck, 1800, isAborted);
+                windowAck = state.ackSeq;
                 if (!woke) pacingMs = Math.min(110, pacingMs + 20);
                 else pacingMs = Math.max(25, pacingMs - 5);
               }
@@ -1324,6 +1326,7 @@ export const P2PTransferSection: React.FC = () => {
 
         const maxVerifyAttempts = transport === 'relay' ? 8 : 5;
         for (let attempt = 0; attempt < maxVerifyAttempts && !state.transferAckReceived && !isAborted(); attempt++) {
+          state.resumeStates = null;
           const prevAck = state.ackSeq;
           sendProto(
             transport,
@@ -1342,8 +1345,9 @@ export const P2PTransferSection: React.FC = () => {
           if (state.transferAckReceived || isAborted()) break;
 
           // If receiver replied with transfer-resume listing missing chunks, retransmit ONLY missing ones
-          if (state.resumeStates) {
-            for (const fs of state.resumeStates) {
+          const report = (state as UnifiedSenderAckState).resumeStates;
+          if (report) {
+            for (const fs of report) {
               if (fs.complete || fs.missing.length === 0) continue;
               const file = files[fs.fileIndex];
               if (!file) continue;

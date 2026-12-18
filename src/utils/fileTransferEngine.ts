@@ -46,20 +46,16 @@ export function computeRemainingChunkIndices(
   if (totalChunks <= 0) return [];
   if (resumeState?.complete) return [];
 
+  // A resume report only includes the first 64 gaps. Beyond that prefix
+  // the receiver's state is unknown unless all gaps were enumerated.
+  const gaps = new Set(resumeState?.missing ?? []);
+  const completeList = resumeState && resumeState.receivedCount + gaps.size === totalChunks;
+  const lastGap = Math.max(-1, ...gaps);
   const remaining: number[] = [];
-  if (resumeState && resumeState.missing.length > 0) {
-    // If receiver reported explicit missing indices and no more are unaccounted for, prioritize them
-    const missingSet = new Set(resumeState.missing);
-    for (let i = 0; i < totalChunks; i++) {
-      if (missingSet.has(i) && !ackedChunks.has(i)) {
-        remaining.push(i);
-      }
-    }
-    if (remaining.length > 0) return remaining;
-  }
-
   for (let i = 0; i < totalChunks; i++) {
-    if (!ackedChunks.has(i)) remaining.push(i);
+    if (gaps.has(i) || (!completeList && i > lastGap && !ackedChunks.has(i))) {
+      remaining.push(i);
+    }
   }
   return remaining;
 }
