@@ -6,6 +6,8 @@ export type PongFrame = {
 };
 export type Match = PongFrame & { vx: number; vy: number; delay: number };
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+export const clampPaddle = (y:number) => clamp(y, PAD/2, H-PAD/2);
+export const movePaddle = (y:number, dir:Direction, dt:number) => clampPaddle(y + dir * 350 * dt);
 export const makeMatch = (): Match => ({ l: H/2, r: H/2, x: W/2, y: H/2, a: 0, b: 0, phase: 'idle', vx: 0, vy: 0, delay: 0 });
 function serve(m: Match, direction: number) {
   m.x = W/2; m.y = H/2; m.vx = 295 * direction;
@@ -32,8 +34,8 @@ export function advance(m: Match, elapsed: number, left: Direction, right: Direc
   // Cap each move below one ball radius even at maximum speed.
   while (time > 1e-8) {
     const dt = Math.min(time, 1/180); time -= dt;
-    m.l = clamp(m.l + left * 350 * dt, PAD/2, H-PAD/2);
-    m.r = clamp(m.r + right * 350 * dt, PAD/2, H-PAD/2);
+    m.l = movePaddle(m.l, left, dt);
+    m.r = movePaddle(m.r, right, dt);
     if (m.phase === 'serve') { m.delay -= dt; if (m.delay <= 0) m.phase = 'play'; continue; }
     const lastX = m.x;
     m.x += m.vx*dt; m.y += m.vy*dt;

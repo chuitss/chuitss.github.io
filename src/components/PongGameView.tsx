@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowUp, ArrowDown, Copy, Link2, Play, RotateCcw } from 'lucide-react';
 import { advance, BALL, beginMatch, FACE, frame, H, isFrame, makeMatch, PAD, W, WIN, type Direction, type PongFrame } from '../pong/engine';
 import { createPongRoom, joinPongRoom, type PongConnection } from '../pong/online';
+import { GuestPaddle } from '../pong/prediction';
 import './PongGameView.css';
 
 type Mode = 'local' | 'host' | 'guest';
@@ -19,16 +20,29 @@ export function PongGameView({onBack}: {onBack: () => void}) {
   const m = useRef(makeMatch()), role = useRef<Mode>('local'), netStatus = useRef<Status>('offline');
   const keys = useRef(new Set<string>()), touches = useRef(new Map<number,{side:0|1;d:Direction}>());
   const peer = useRef<PongConnection|null>(null), abort = useRef<AbortController|null>(null);
-  const remote = useRef({dir:0 as Direction, at:0}), lastInput = useRef({dir:0 as Direction,at:0});
+  const remote = useRef<{dir:Direction; at:number; stamp?:number}>({dir:0,at:0});
+  const guestPaddle = useRef(new GuestPaddle());
   const guestFrames = useRef<{from:PongFrame; to:PongFrame; at:number}|null>(null);
   const lastFrame = useRef<PongFrame>(snapshot), copyTimer = useRef<ReturnType<typeof setTimeout>|null>(null);
   function paint(s:PongFrame) { lastFrame.current = s; draw(s); }
   function changeStatus(s:Status) { netStatus.current=s; showStatus(s); }
-  function clearInput() { keys.current.clear(); touches.current.clear(); }
+  function readControls() {
+    let l=held(keys.current,'KeyW','KeyS'), r=held(keys.current,'ArrowUp','ArrowDown');
+    for(const {side,d} of touches.current.values()){if(side===0)l+=d;else r+=d;}
+    return {l,r};
+  }
+  function syncGuestInput(now=performance.now()) {
+    const c=peer.current;
+    if(role.current!=='guest' || netStatus.current!=='connected' || !c) return;
+    const {l,r}=readControls();
+    guestPaddle.current.input(direction(l+r),now,msg=>c.send(msg));
+  }
+  function clearInput() { keys.current.clear(); touches.current.clear(); syncGuestInput(); }
+  function releaseTouch(id:number) { if(touches.current.delete(id)) syncGuestInput(); }
   function detach() {
     abort.current?.abort(); abort.current=null;
     peer.current?.close(); peer.current=null; remote.current={dir:0,at:0};
-    lastInput.current={dir:0,at:0}; guestFrames.current=null; clearInput();
+    guestPaddle.current=new GuestPaddle(); guestFrames.current=null; clearInput();
   }
   function reset(next:Mode) {
     detach(); role.current=next; showMode(next); changeStatus(next==='local'?'offline':'opening');
@@ -38,38 +52,34 @@ export function PongGameView({onBack}: {onBack: () => void}) {
     const down = (e:KeyboardEvent) => {
       if(e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !controlCodes.has(e.code) ||
         e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      e.preventDefault(); keys.current.add(e.code);
+      e.preventDefault(); keys.current.add(e.code); syncGuestInput();
     };
-    const up = (e:KeyboardEvent) => { keys.current.delete(e.code); };
+    const up = (e:KeyboardEvent) => { if(keys.current.delete(e.code)) syncGuestInput(); };
     const hidden = () => { if(document.hidden) clearInput(); };
     window.addEventListener('keydown',down); window.addEventListener('keyup',up);
     window.addEventListener('blur',clearInput); document.addEventListener('visibilitychange',hidden);
     let loop=0, previous=performance.now(), sent=0;
-    const run = (now:number) => {
-      const dt=(now-previous)/1000; previous=now;
-      const keyL=held(keys.current,'KeyW','KeyS'), keyR=held(keys.current,'ArrowUp','ArrowDown');
-      let touchL=0,touchR=0;
-      for(const {side,d} of touches.current.values()){if(side===0)touchL+=d;else touchR+=d;}
+    const run = () => {
+      const now=performance.now(), dt=(now-previous)/1000; previous=now;
       if(role.current==='guest' && netStatus.current==='connected') {
-        const d=direction(keyL+keyR+touchR+touchL);
-        if(peer.current && (d!==lastInput.current.dir || now-lastInput.current.at>140)){
-          peer.current.send({t:'input',d}); lastInput.current={dir:d,at:now};
-        }
-        const g=guestFrames.current;
+        syncGuestInput(now);
+        const r=guestPaddle.current.tick(now), g=guestFrames.current;
         if(g && g.to.phase==='play' && g.from.phase==='play' && g.to.a===g.from.a && g.to.b===g.from.b){
           const t=Math.min(1,(now-g.at)/40), mix=(a:number,b:number)=>a+(b-a)*t;
-          paint({...g.to,x:mix(g.from.x,g.to.x),y:mix(g.from.y,g.to.y),l:mix(g.from.l,g.to.l),r:mix(g.from.r,g.to.r)});
+          paint({...g.to,x:mix(g.from.x,g.to.x),y:mix(g.from.y,g.to.y),l:mix(g.from.l,g.to.l),r});
           if(t===1) guestFrames.current=null;
-        }
+        } else if(r!==lastFrame.current.r) paint({...lastFrame.current,r});
       } else if(role.current==='local' || (role.current==='host' && netStatus.current==='connected')) {
         const game=m.current;
         if(game.phase==='serve' || game.phase==='play') {
-          const left=direction(keyL+touchL+(role.current==='host'?keyR+touchR:0));
-          const right=role.current==='local'?direction(keyR+touchR):(now-remote.current.at<600?remote.current.dir:0);
+          const {l,r}=readControls();
+          const left=direction(l+(role.current==='host'?r:0));
+          const right=role.current==='local'?direction(r):(now-remote.current.at<600?remote.current.dir:0);
           advance(game,dt,left,right); paint(frame(game));
         }
         if(role.current==='host' && peer.current && now-sent>=40){
-          peer.current.send({t:'state',s:frame(game)}); sent=now;
+          const {stamp,at}=remote.current;
+          peer.current.send({t:'state',s:frame(game),echo:stamp,age:now-at}); sent=now;
         }
       }
       loop=requestAnimationFrame(run);
@@ -95,11 +105,12 @@ export function PongGameView({onBack}: {onBack: () => void}) {
       onMessage:(raw:unknown)=>{
         if(controller.signal.aborted || netStatus.current!=='connected' || !raw || typeof raw!=='object')return;
         const v=raw as Record<string,unknown>;
-        if(which==='host' && v.t==='input' && (v.d===0 || v.d===1 || v.d===-1)) remote.current={dir:v.d,at:performance.now()};
+        if(which==='host' && v.t==='input' && (v.d===0 || v.d===1 || v.d===-1)) remote.current={dir:v.d,at:performance.now(),stamp:typeof v.stamp==='number' && Number.isFinite(v.stamp)?v.stamp:undefined};
         if(which==='guest' && v.t==='state' && isFrame(v.s)){
-          const s=v.s, from=lastFrame.current;
-          if(from.phase==='play' && s.phase==='play' && from.a===s.a && from.b===s.b) guestFrames.current={from,to:s,at:performance.now()};
-          else {guestFrames.current=null;paint(s);}
+          const s=v.s, from=lastFrame.current, now=performance.now();
+          const r=guestPaddle.current.receive(s,now,v.echo,v.age);
+          if(from.phase==='play' && s.phase==='play' && from.a===s.a && from.b===s.b) guestFrames.current={from,to:s,at:now};
+          else {guestFrames.current=null;paint({...s,r});}
         }
       },
     };
@@ -134,9 +145,9 @@ export function PongGameView({onBack}: {onBack: () => void}) {
     'Готовы к подаче?';
   function controls(side:0|1,name:string){
     return <div className="pg-controls"><small>{name}</small>{([-1,1] as const).map(d=><button type="button" key={d}
-      aria-label={name+(d===-1?': вверх':': вниз')} onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);touches.current.set(e.pointerId,{side,d});}}
-      onPointerUp={e=>touches.current.delete(e.pointerId)} onPointerCancel={e=>touches.current.delete(e.pointerId)}
-      onLostPointerCapture={e=>touches.current.delete(e.pointerId)}>{d===-1?<ArrowUp size={18}/>:<ArrowDown size={18}/>}</button>)}</div>;
+      aria-label={name+(d===-1?': вверх':': вниз')} onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);touches.current.set(e.pointerId,{side,d});syncGuestInput();}}
+      onPointerUp={e=>releaseTouch(e.pointerId)} onPointerCancel={e=>releaseTouch(e.pointerId)}
+      onLostPointerCapture={e=>releaseTouch(e.pointerId)}>{d===-1?<ArrowUp size={18}/>:<ArrowDown size={18}/>}</button>)}</div>;
   }
   return <main className="pong-page"><div className="pg-wrap">
     <button className="pg-back" onClick={()=>{detach();onBack();}}><ArrowLeft size={16}/>К играм</button>
