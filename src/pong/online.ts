@@ -51,13 +51,33 @@ export function openPongTransport(
     const pending = new Map<DataConnection, ReturnType<typeof setTimeout>>();
     const startup = setTimeout(() => stop(UNREACHABLE), timeout);
     const cancel = () => stop(STOPPED, false);
+    // State and direction packets are complete snapshots, not events. Once the
+    // transport is backed up, queue only the newest one for this direction.
+    let latest: object | undefined, retry: ReturnType<typeof setTimeout> | undefined;
+    function write(conn: DataConnection, message: object) {
+      try { conn.send({ kind: 'game', value: message }); }
+      catch { stop(LOST); }
+    }
+    function flushLatest() {
+      if (!latest || !opponent?.open || ended) return;
+      const link = opponent;
+      if (link.dataChannel.bufferedAmount > 0 ||
+          ('bufferSize' in link && typeof link.bufferSize === 'number' && link.bufferSize > 0)) {
+        // Poll only while stalled; keyup must drain even if the guest stops rendering.
+        retry ??= setTimeout(() => { retry = undefined; flushLatest(); }, 16);
+        return;
+      }
+      clearTimeout(retry); retry = undefined;
+      const current = latest; latest = undefined;
+      write(link, current);
+    }
     const session: PongConnection = {
       code, close: cancel,
       send(message) {
-        if (!ended && admitted && opponent?.open) {
-          try { opponent.send({ kind: 'game', value: message }); }
-          catch { stop(LOST); }
-        }
+        if (ended || !admitted || !opponent?.open) return;
+        if ('t' in message && message.t === (host ? 'state' : 'input')) {
+          latest = message; flushLatest();
+        } else write(opponent, message);
       },
     };
     function ready() {
@@ -70,6 +90,7 @@ export function openPongTransport(
     function stop(detail: string, notify = true) {
       if (ended) return;
       ended = true;
+      clearTimeout(retry); latest = undefined;
       signal?.removeEventListener('abort', cancel);
       clearTimeout(startup);
       for (const timer of pending.values()) clearTimeout(timer);
