@@ -32,11 +32,10 @@ export const DEFAULT_GAMES: GameItem[] = [
   {
     id: 'tanks-in-maze',
     title: 'Танки в лабиринте',
-    url: './#game/tanks-in-maze',
+    url: 'https://tanki-v-labirinte.ai.studio/',
     genre: 'Аркада',
-    description: '2D тактическая арена с рикошетами, бонусами, ботами и игрой до 4 участников.',
-    openMode: 'embed',
-    isBuiltIn: true,
+    description: 'Танковая арена с рикошетами в лабиринте.',
+    openMode: 'tab',
     createdAt: 1765929600000,
   },
 ];

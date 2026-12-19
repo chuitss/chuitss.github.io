@@ -80,9 +80,11 @@ test('games: filtering and JSON import validation', () => {
   assert.equal(DEFAULT_GAMES[0].openMode, 'tab');
   assert.equal(DEFAULT_GAMES[1].id, 'tanks-in-maze');
   assert.equal(DEFAULT_GAMES[1].title, 'Танки в лабиринте');
-  assert.equal(DEFAULT_GAMES[1].openMode, 'embed');
-  assert.equal(DEFAULT_GAMES[1].isBuiltIn, true);
-  assert.equal(extractDomainLabel(DEFAULT_GAMES[1].url), 'Встроенная');
+  assert.equal(DEFAULT_GAMES[1].openMode, 'tab');
+  assert.equal(DEFAULT_GAMES[1].isBuiltIn, undefined);
+  assert.equal(DEFAULT_GAMES[1].url, 'https://tanki-v-labirinte.ai.studio/');
+  assert.equal(extractDomainLabel(DEFAULT_GAMES[1].url), 'tanki-v-labirinte.ai.studio');
+  assert.equal(extractDomainLabel('./#game/tanks-in-maze'), 'Встроенная');
 
   const okImport = parseGamesImport(
     JSON.stringify([{ title: 'Platformer', url: 'https://user.github.io/jump', genre: 'Платформер' }])
