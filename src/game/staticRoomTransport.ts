@@ -12,6 +12,7 @@ import {
   canSendNonCriticalSnapshot,
   clampTargetScore,
   expireStaleInputs,
+  releaseDepartedSlot,
   INPUT_TIMEOUT_MS,
   sanitizeMapSize,
   sanitizePlayerName,
@@ -1178,20 +1179,7 @@ export class StaticP2pRoomTransport implements RoomTransport {
     delete this.inputs[client.slotId];
     delete this.lastInputMs[client.slotId];
 
-    if (!this.arena) {
-      this.slots[client.slotId] = {
-        id: client.slotId,
-        type: 'empty',
-        label: TANK_PALETTES[client.slotId].name,
-        connected: false,
-      };
-    } else {
-      const tank = this.arena.tanks.find((t) => t.id === client.slotId);
-      if (tank) {
-        tank.isBot = true;
-        tank.label = `Бот ${client.slotId + 1}`;
-      }
-    }
+    releaseDepartedSlot(this.slots, this.arena, client.slotId);
     this.broadcastRoomUpdate();
   }
 

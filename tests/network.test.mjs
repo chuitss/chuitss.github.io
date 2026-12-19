@@ -48,3 +48,37 @@ test('direct to relay to direct preserves sequence and ignores unrelated broadca
   frame('peer', 990);
   assert.deepEqual(seen, [1,2,3,5,6]);
 });
+
+test('guest leaving in a match becomes a bot only until the lobby; the slot can be reused', (t) => {
+  const events = [];
+  const host = new StaticP2pRoomTransport({
+    onMessage: msg => events.push(msg), onClose() {}, onConnectingChange() {},
+  });
+  // Supply an offline host without opening real broker/peer connections.
+  host.role = 'host';
+  host.roomCode = 'TEST';
+  host.slots = [
+    {id: 0, type: 'human', label: 'Host'},
+    {id: 1, type: 'bot', label: 'Practice bot'},
+    {id: 2, type: 'empty', label: 'Free'},
+    {id: 3, type: 'empty', label: 'Free'},
+  ];
+  t.mock.method(host, 'ensureHostTickLoop', () => {});
+  const receive = (id, msg) => host.handleRemoteClientPayload(id, msg, 'bc');
+  receive('first', {type: 'join_room', code: 'TEST', playerName: 'First'});
+  host.send({type: 'start_match'});
+  assert.equal(host.arena.tanks.find(t => t.id === 2).isBot, false);
+  receive('first', {type: 'leave_room'});
+  assert.equal(host.arena.tanks.find(t => t.id === 2).isBot, true);
+  host.send({type: 'return_lobby'});
+  const room = events.at(-1).room;
+  assert.equal(room.inGame, false);
+  assert.equal(room.slots[2].type, 'empty');
+  assert.equal(room.slots[2].connected, false);
+  assert.equal(room.slots[1].type, 'bot');
+  host.send({type: 'start_match'});
+  assert.deepEqual(host.arena.tanks.map(t => t.id), [0, 1]);
+  host.send({type: 'return_lobby'});
+  receive('next', {type: 'join_room', code: 'TEST', playerName: 'Next guest'});
+  assert.equal(events.at(-1).room.slots[2].label, 'Next guest');
+});

@@ -1,4 +1,16 @@
 import { LatchedInput } from './netTypes';
+import { TANK_PALETTES, type ArenaState, type SlotConfig } from './types';
+
+// A finalized departure releases the lobby seat immediately. The current match
+// keeps its own tank until it ends, without registering a bot for future games.
+export function releaseDepartedSlot(slots: SlotConfig[], arena: ArenaState | null, id: number): void {
+  slots[id] = { id, type: 'empty', label: TANK_PALETTES[id].name, connected: false };
+  const tank = arena?.tanks.find((t) => t.id === id);
+  if (tank) {
+    tank.isBot = true;
+    tank.label = `Бот ${id + 1}`;
+  }
+}
 
 export const INPUT_TIMEOUT_MS = 600;
 export const WS_BUFFERED_LIMIT_BYTES = 64 * 1024;

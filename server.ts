@@ -8,6 +8,7 @@ import {
   canSendNonCriticalSnapshot,
   clampTargetScore,
   expireStaleInputs,
+  releaseDepartedSlot,
   INPUT_TIMEOUT_MS,
   sanitizeMapSize,
   sanitizePlayerName,
@@ -158,20 +159,7 @@ function finalizeSlotRemoval(room: GameRoom, slotId: number): void {
   delete room.inputs[slotId];
   delete room.lastInputMs[slotId];
 
-  if (!room.arena) {
-    room.slots[slotId] = {
-      id: slotId,
-      type: 'empty',
-      label: TANK_PALETTES[slotId].name,
-      connected: false,
-    };
-  } else {
-    const tank = room.arena.tanks.find((t) => t.id === slotId);
-    if (tank) {
-      tank.isBot = true;
-      tank.label = `Бот ${slotId + 1}`;
-    }
-  }
+  releaseDepartedSlot(room.slots, room.arena, slotId);
 
   if (room.clients.size === 0 && room.pendingSessions.size === 0) {
     rooms.delete(room.code);
