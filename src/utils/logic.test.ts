@@ -9,7 +9,9 @@ import {
   parseGamesImport,
   validateGameInput,
 } from './games';
-import { buildQrPayload, contrastRatioHex } from './qr';
+import { buildQrPayload, contrastRatioHex, type QrPayloadFields } from './qr';
+import { renderQrPreview, type PreviewRequest } from './qrPreview';
+import { resolveHubRoute } from './hubRoute';
 import {
   decodeMqttPackets,
   encodeConnect,
@@ -544,4 +546,37 @@ test('network config: parseIceServersResponse handles Metered bare array, Cloudf
 
   // Empty / invalid response falls back safely
   assert.deepEqual(parseIceServersResponse(null), { servers: [], ttlSeconds: 300 });
+});
+
+test('hub: a connect invite opens transfer, but never overrides explicit navigation', () => {
+  const invite = '?connect=ABC123';
+  assert.equal(resolveHubRoute('', invite).tab, 'p2p');
+  assert.equal(resolveHubRoute('#p2p', invite).tab, 'p2p');
+  assert.equal(resolveHubRoute('#games', invite).tab, 'games');
+  assert.equal(resolveHubRoute('#qr', invite).tab, 'qr');
+  assert.equal(resolveHubRoute('#game/tanks-in-maze', invite).builtInGame, 'tanks-in-maze');
+});
+
+test('qr: HTTP scheme is case-insensitive without altering the rest of the URL', () => {
+  const fields: QrPayloadFields = {
+    text: '', url: '', wifiSsid: '', wifiPassword: '', wifiEncryption: 'WPA',
+    wifiHidden: false, emailAddress: '', emailSubject: '', emailBody: '',
+  };
+  for (const url of ['HTTPS://example.com/AbC', 'hTtP://example.com/X?q=Yes']) {
+    assert.equal(buildQrPayload('url', { ...fields, url }).payload, url);
+  }
+});
+
+test('qr: oversized previews have an actionable error and no exportable SVG; valid input recovers', async () => {
+  const options: PreviewRequest = {
+    payload: '', errorCorrectionLevel: 'H', margin: 2, color: { dark: '#000000', light: '#ffffff' },
+  };
+  for (const payload of ['x'.repeat(2000), '1'.repeat(7090)]) {
+    const overflow = await renderQrPreview({ ...options, payload });
+    assert.match(overflow.error, /Слишком много данных/);
+    assert.equal(overflow.svg, '');
+  }
+  const valid = await renderQrPreview({ ...options, payload: 'коротко' });
+  assert.equal(valid.error, '');
+  assert.match(valid.svg, /<svg/);
 });

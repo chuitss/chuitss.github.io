@@ -35,7 +35,7 @@ export function buildQrPayload(
         return { payload: '', error: 'Введите ссылку (URL)' };
       }
       const withProto =
-        raw.startsWith('http://') || raw.startsWith('https://')
+        /^https?:\/\//i.test(raw)
           ? raw
           : `https://${raw}`;
       return { payload: withProto };

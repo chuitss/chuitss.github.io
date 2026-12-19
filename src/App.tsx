@@ -6,13 +6,7 @@ import { QrGeneratorSection } from './components/QrGeneratorSection';
 import { TanksGameView } from './components/TanksGameView';
 import { DEFAULT_GAMES, GameItem } from './utils/games';
 
-type HubTab = 'games' | 'p2p' | 'qr';
-type BuiltInGameId = 'tanks-in-maze';
-
-interface RouteState {
-  tab: HubTab;
-  builtInGame: BuiltInGameId | null;
-}
+import { resolveHubRoute, type HubTab, type RouteState } from './utils/hubRoute';
 
 const NAV_ITEMS: Array<{ id: HubTab; label: string }> = [
   { id: 'games', label: 'Игры' },
@@ -21,20 +15,9 @@ const NAV_ITEMS: Array<{ id: HubTab; label: string }> = [
 ];
 
 function parseRoute(): RouteState {
-  if (typeof window === 'undefined') {
-    return { tab: 'games', builtInGame: null };
-  }
-  const rawHash = window.location.hash.replace(/^#/, '').split('?')[0].toLowerCase();
-  if (rawHash === 'game/tanks-in-maze') {
-    return { tab: 'games', builtInGame: 'tanks-in-maze' };
-  }
-  if (rawHash === 'qr') {
-    return { tab: 'qr', builtInGame: null };
-  }
-  if (rawHash === 'p2p' || new URLSearchParams(window.location.search).has('connect')) {
-    return { tab: 'p2p', builtInGame: null };
-  }
-  return { tab: 'games', builtInGame: null };
+  return typeof window === 'undefined'
+    ? { tab: 'games', builtInGame: null }
+    : resolveHubRoute(window.location.hash, window.location.search);
 }
 
 export default function App() {

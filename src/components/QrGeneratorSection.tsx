@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
+import { renderQrPreview, type PreviewRequest } from '../utils/qrPreview';
 import { Check, Copy, Download, QrCode } from 'lucide-react';
 import {
   buildQrPayload,
@@ -42,10 +43,11 @@ export const QrGeneratorSection: React.FC = () => {
   const [bgColor, setBgColor] = useState<string>('#FFFFFF');
   const [margin, setMargin] = useState<number>(2);
 
-  const [svgMarkup, setSvgMarkup] = useState<string>('');
+  const [preview, setPreview] = useState<{ request: PreviewRequest; svg: string; error: string } | null>(null);
+  const [failedPng, setFailedPng] = useState<{ request: PreviewRequest; size: number } | null>(null);
   const [copiedText, setCopiedText] = useState(false);
 
-  const { payload, error } = useMemo(
+  const { payload, error: inputError } = useMemo(
     () => buildQrPayload(mode, fields),
     [mode, fields]
   );
@@ -55,33 +57,21 @@ export const QrGeneratorSection: React.FC = () => {
     [fgColor, bgColor]
   );
 
+  const request = useMemo<PreviewRequest>(() => ({
+    payload, errorCorrectionLevel: errorLevel, margin, color: { dark: fgColor, light: bgColor },
+  }), [payload, errorLevel, margin, fgColor, bgColor]);
+  const current = preview?.request === request ? preview : null;
+  const svgMarkup = current?.svg || '';
+  const error = inputError || current?.error;
+
   useEffect(() => {
+    if (!request.payload) return;
     let active = true;
-    if (!payload) {
-      setSvgMarkup('');
-      return;
-    }
-
-    QRCode.toString(payload, {
-      type: 'svg',
-      errorCorrectionLevel: errorLevel,
-      margin,
-      color: {
-        dark: fgColor,
-        light: bgColor,
-      },
-    })
-      .then((svg) => {
-        if (active) setSvgMarkup(svg);
-      })
-      .catch(() => {
-        if (active) setSvgMarkup('');
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [payload, errorLevel, margin, fgColor, bgColor]);
+    renderQrPreview(request).then(result => {
+      if (active) setPreview({ request, ...result });
+    });
+    return () => { active = false; };
+  }, [request]);
 
   const handleDownloadSvg = () => {
     if (!svgMarkup) return;
@@ -95,22 +85,27 @@ export const QrGeneratorSection: React.FC = () => {
   };
 
   const handleDownloadPng = async () => {
-    if (!payload) return;
-    const canvas = document.createElement('canvas');
-    await QRCode.toCanvas(canvas, payload, {
-      width: size,
-      errorCorrectionLevel: errorLevel,
-      margin,
-      color: {
-        dark: fgColor,
-        light: bgColor,
-      },
-    });
-    const url = canvas.toDataURL('image/png');
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `qrcode-${size}px.png`;
-    link.click();
+    if (!svgMarkup) return;
+    try {
+      const canvas = document.createElement('canvas');
+      await QRCode.toCanvas(canvas, payload, {
+        width: size,
+        errorCorrectionLevel: errorLevel,
+        margin,
+        color: {
+          dark: fgColor,
+          light: bgColor,
+        },
+      });
+      const url = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `qrcode-${size}px.png`;
+      link.click();
+      setFailedPng(null);
+    } catch {
+      setFailedPng({request, size});
+    }
   };
 
   const handleCopyPayload = async () => {
@@ -413,7 +408,7 @@ export const QrGeneratorSection: React.FC = () => {
               ) : (
                 <div className="flex flex-col items-center gap-2 text-center text-[#64748B]">
                   <QrCode className="h-10 w-10" aria-hidden="true" />
-                  <p className="text-sm">{error || 'Заполните данные слева'}</p>
+                  <p className="text-sm" role="status">{error || (payload ? 'Создаём QR-код…' : 'Заполните данные слева')}</p>
                 </div>
               )}
             </div>
@@ -445,10 +440,13 @@ export const QrGeneratorSection: React.FC = () => {
             )}
           </div>
 
+          {failedPng?.request === request && failedPng.size === size && (
+            <p role="alert" className="mt-3 text-sm text-amber-400">Не удалось сохранить PNG. Попробуйте ещё раз или скачайте SVG.</p>
+          )}
           <div className="mt-5 grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-4">
             <button
               type="button"
-              disabled={!payload || Boolean(error)}
+              disabled={!svgMarkup}
               onClick={handleDownloadPng}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#4F7DF3] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
             >
@@ -457,7 +455,7 @@ export const QrGeneratorSection: React.FC = () => {
             </button>
             <button
               type="button"
-              disabled={!svgMarkup || Boolean(error)}
+              disabled={!svgMarkup}
               onClick={handleDownloadSvg}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#090A0F] px-4 py-2.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
             >
