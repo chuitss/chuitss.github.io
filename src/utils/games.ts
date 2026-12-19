@@ -22,10 +22,10 @@ export interface GameItem {
 export const DEFAULT_GAMES: GameItem[] = [
   {
     id: 'astromine',
-    title: 'astromine',
-    url: 'https://astrominee.ai.studio',
-    genre: 'Веб-игра',
-    description: '',
+    title: 'AstroMine',
+    url: '/astromine/',
+    genre: 'Приключения',
+    description: 'Исследуйте пещеры, прокладывайте тоннели и вывозите руду. Можно одному или командой до четырёх шахтёров.',
     openMode: 'tab',
     createdAt: 1765622400000,
   },
@@ -128,6 +128,7 @@ export function extractDomainLabel(rawUrl: string): string {
   if (trimmed.startsWith('./#game/') || trimmed.startsWith('#game/')) {
     return 'Встроенная';
   }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return 'На этом сайте';
   if (trimmed.startsWith('./') || trimmed.startsWith('/')) {
     return 'Локальный файл';
   }

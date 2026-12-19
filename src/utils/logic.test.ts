@@ -77,9 +77,11 @@ test('games: filtering and JSON import validation', () => {
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].id, 'g1');
   assert.equal(DEFAULT_GAMES.length, 3);
-  assert.equal(DEFAULT_GAMES[0].title, 'astromine');
-  assert.equal(DEFAULT_GAMES[0].url, 'https://astrominee.ai.studio');
+  assert.equal(DEFAULT_GAMES[0].title, 'AstroMine');
+  assert.equal(DEFAULT_GAMES[0].url, '/astromine/');
   assert.equal(DEFAULT_GAMES[0].openMode, 'tab');
+  assert.equal(extractDomainLabel(DEFAULT_GAMES[0].url), 'На этом сайте');
+  assert.deepEqual(filterGames(DEFAULT_GAMES, 'тоннели', 'Приключения').map(g => g.id), ['astromine']);
   assert.equal(DEFAULT_GAMES[1].id, 'tanks-in-maze');
   assert.equal(DEFAULT_GAMES[1].title, 'Танки в лабиринте');
   assert.equal(DEFAULT_GAMES[1].openMode, 'tab');
