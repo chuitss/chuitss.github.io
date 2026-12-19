@@ -28,26 +28,42 @@ export function isFrame(value: unknown): value is PongFrame {
     between(s.a,0,WIN) && Number.isInteger(s.a) && between(s.b,0,WIN) && Number.isInteger(s.b) &&
     ['idle','serve','play','won'].some(p => p === s.phase);
 }
+// Advance within one small simulation step. Reflect any remaining travel off a wall
+// rather than discarding it, so sampling at the paddle face is frame-rate independent.
+function travel(m: Match, dt: number) {
+  m.x += m.vx * dt;
+  m.y += m.vy * dt;
+  if (m.y <= BALL && m.vy < 0) {
+    m.y = 2*BALL-m.y; m.vy = -m.vy;
+  } else if (m.y >= H-BALL && m.vy > 0) {
+    m.y = 2*(H-BALL)-m.y; m.vy = -m.vy;
+  }
+}
 export function advance(m: Match, elapsed: number, left: Direction, right: Direction) {
   if (m.phase === 'idle' || m.phase === 'won' || !Number.isFinite(elapsed)) return;
   let time = clamp(elapsed, 0, 0.08);
   // Cap each move below one ball radius even at maximum speed.
   while (time > 1e-8) {
     const dt = Math.min(time, 1/180); time -= dt;
+    const lastL = m.l, lastR = m.r;
     m.l = movePaddle(m.l, left, dt);
     m.r = movePaddle(m.r, right, dt);
     if (m.phase === 'serve') { m.delay -= dt; if (m.delay <= 0) m.phase = 'play'; continue; }
-    const lastX = m.x;
-    m.x += m.vx*dt; m.y += m.vy*dt;
-    if (m.y < BALL) { m.y = BALL; m.vy = Math.abs(m.vy); }
-    if (m.y > H-BALL) { m.y = H-BALL; m.vy = -Math.abs(m.vy); }
     const toLeft = m.vx < 0, face = toLeft ? FACE+BALL : W-FACE-BALL;
-    const crosses = toLeft ? lastX >= face && m.x <= face : lastX <= face && m.x >= face;
-    const offset = m.y - (toLeft ? m.l : m.r);
-    if (crosses && Math.abs(offset) <= PAD/2+BALL) {
-      const angle = clamp(offset/(PAD/2),-1,1)*Math.PI/3;
-      const speed = Math.min(700,Math.hypot(m.vx,m.vy)*1.07);
-      m.x = face; m.vx = (toLeft ? 1 : -1)*Math.cos(angle)*speed; m.vy = Math.sin(angle)*speed;
+    const impact = m.vx === 0 ? Infinity : (face-m.x)/m.vx;
+    if (impact >= 0 && impact <= dt) {
+      travel(m, impact);
+      m.x = face;
+      const paddle = movePaddle(toLeft ? lastL : lastR, toLeft ? left : right, impact);
+      const offset = m.y-paddle;
+      if (Math.abs(offset) <= PAD/2+BALL) {
+        const angle = clamp(offset/(PAD/2),-1,1)*Math.PI/3;
+        const speed = Math.min(700,Math.hypot(m.vx,m.vy)*1.07);
+        m.vx = (toLeft ? 1 : -1)*Math.cos(angle)*speed; m.vy = Math.sin(angle)*speed;
+      }
+      travel(m, dt-impact);
+    } else {
+      travel(m, dt);
     }
     if (m.x < -BALL || m.x > W+BALL) {
       const missedLeft = m.x < 0;
