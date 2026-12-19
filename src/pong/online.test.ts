@@ -84,4 +84,3 @@ test('Pong: a peer that initializes after timeout is destroyed; no callbacks fol
   await new Promise(resolve=>setTimeout(resolve,30));
   assert.equal(destroyed,true); assert.deepEqual(o.status,[]);
 });
-

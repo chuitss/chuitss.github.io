@@ -157,4 +157,3 @@ export function joinPongRoom(raw: string, options: PongOnlineOptions): Promise<P
   if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code)) return Promise.reject(new Error('Введите код комнаты из шести символов.'));
   return openPongTransport(false, code, options);
 }
-
