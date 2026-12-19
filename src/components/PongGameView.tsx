@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUp, ArrowDown, Copy, Link2, Play, RotateCcw } from 'luc
 import { advance, BALL, beginMatch, FACE, frame, H, isFrame, makeMatch, PAD, W, WIN, type Direction, type PongFrame } from '../pong/engine';
 import { createPongRoom, joinPongRoom, type PongConnection } from '../pong/online';
 import { GuestPaddle } from '../pong/prediction';
+import { GuestScene } from '../pong/guest-scene';
 import './PongGameView.css';
 
 type Mode = 'local' | 'host' | 'guest';
@@ -22,7 +23,7 @@ export function PongGameView({onBack}: {onBack: () => void}) {
   const peer = useRef<PongConnection|null>(null), abort = useRef<AbortController|null>(null);
   const remote = useRef<{dir:Direction; at:number; stamp?:number}>({dir:0,at:0});
   const guestPaddle = useRef(new GuestPaddle());
-  const guestFrames = useRef<{from:PongFrame; to:PongFrame; at:number}|null>(null);
+  const guestScene = useRef(new GuestScene());
   const lastFrame = useRef<PongFrame>(snapshot), copyTimer = useRef<ReturnType<typeof setTimeout>|null>(null);
   function paint(s:PongFrame) { lastFrame.current = s; draw(s); }
   function changeStatus(s:Status) { netStatus.current=s; showStatus(s); }
@@ -42,7 +43,7 @@ export function PongGameView({onBack}: {onBack: () => void}) {
   function detach() {
     abort.current?.abort(); abort.current=null;
     peer.current?.close(); peer.current=null; remote.current={dir:0,at:0};
-    guestPaddle.current=new GuestPaddle(); guestFrames.current=null; clearInput();
+    guestPaddle.current=new GuestPaddle(); guestScene.current=new GuestScene(); clearInput();
   }
   function reset(next:Mode) {
     detach(); role.current=next; showMode(next); changeStatus(next==='local'?'offline':'opening');
@@ -63,12 +64,8 @@ export function PongGameView({onBack}: {onBack: () => void}) {
       const now=performance.now(), dt=(now-previous)/1000; previous=now;
       if(role.current==='guest' && netStatus.current==='connected') {
         syncGuestInput(now);
-        const r=guestPaddle.current.tick(now), g=guestFrames.current;
-        if(g && g.to.phase==='play' && g.from.phase==='play' && g.to.a===g.from.a && g.to.b===g.from.b){
-          const t=Math.min(1,(now-g.at)/40), mix=(a:number,b:number)=>a+(b-a)*t;
-          paint({...g.to,x:mix(g.from.x,g.to.x),y:mix(g.from.y,g.to.y),l:mix(g.from.l,g.to.l),r});
-          if(t===1) guestFrames.current=null;
-        } else if(r!==lastFrame.current.r) paint({...lastFrame.current,r});
+        const shown=guestScene.current.render(now,guestPaddle.current.tick(now));
+        if(shown && shown!==lastFrame.current) paint(shown);
       } else if(role.current==='local' || (role.current==='host' && netStatus.current==='connected')) {
         const game=m.current;
         if(game.phase==='serve' || game.phase==='play') {
@@ -100,17 +97,16 @@ export function PongGameView({onBack}: {onBack: () => void}) {
       signal:controller.signal,
       onStatus:(s:'waiting'|'connected'|'disconnected',detail?:string)=>{
         if(controller.signal.aborted)return;
-        changeStatus(s); if(s==='disconnected') {clearInput(); guestFrames.current=null; setNotice(detail||'Связь прервалась. Создайте комнату или войдите снова.');}
+        changeStatus(s); if(s==='disconnected') {clearInput(); guestScene.current=new GuestScene(); setNotice(detail||'Связь прервалась. Создайте комнату или войдите снова.');}
       },
       onMessage:(raw:unknown)=>{
         if(controller.signal.aborted || netStatus.current!=='connected' || !raw || typeof raw!=='object')return;
         const v=raw as Record<string,unknown>;
         if(which==='host' && v.t==='input' && (v.d===0 || v.d===1 || v.d===-1)) remote.current={dir:v.d,at:performance.now(),stamp:typeof v.stamp==='number' && Number.isFinite(v.stamp)?v.stamp:undefined};
         if(which==='guest' && v.t==='state' && isFrame(v.s)){
-          const s=v.s, from=lastFrame.current, now=performance.now();
-          const r=guestPaddle.current.receive(s,now,v.echo,v.age);
-          if(from.phase==='play' && s.phase==='play' && from.a===s.a && from.b===s.b) guestFrames.current={from,to:s,at:now};
-          else {guestFrames.current=null;paint({...s,r});}
+          const now=performance.now();
+          guestPaddle.current.receive(v.s,now,v.echo,v.age);
+          guestScene.current.receive(v.s,now);
         }
       },
     };
