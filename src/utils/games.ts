@@ -38,6 +38,16 @@ export const DEFAULT_GAMES: GameItem[] = [
     openMode: 'tab',
     createdAt: 1765929600000,
   },
+  {
+    id: 'pong',
+    title: 'Pong',
+    url: './#game/pong',
+    genre: 'Аркада',
+    description: 'Классический пинг-понг на двоих: на одной клавиатуре или онлайн по коду комнаты.',
+    openMode: 'embed',
+    isBuiltIn: true,
+    createdAt: 1797638400000,
+  },
 ];
 
 export function normalizeGameUrl(raw: string): string {

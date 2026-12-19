@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { GamePlayerOverlay } from './components/GamePlayerOverlay';
 import { GamesSection } from './components/GamesSection';
 import { P2PTransferSection } from './components/P2PTransferSection';
@@ -7,6 +7,10 @@ import { TanksGameView } from './components/TanksGameView';
 import { DEFAULT_GAMES, GameItem } from './utils/games';
 
 import { resolveHubRoute, type HubTab, type RouteState } from './utils/hubRoute';
+
+const PongGameView = lazy(() =>
+  import('./components/PongGameView').then(({ PongGameView }) => ({ default: PongGameView }))
+);
 
 const NAV_ITEMS: Array<{ id: HubTab; label: string }> = [
   { id: 'games', label: 'Игры' },
@@ -42,10 +46,10 @@ export default function App() {
   }, []);
 
   const handlePlayGame = useCallback((game: GameItem) => {
-    if (game.isBuiltIn && game.id === 'tanks-in-maze') {
+    if (game.isBuiltIn && (game.id === 'tanks-in-maze' || game.id === 'pong')) {
       setActiveExternalGame(null);
-      setRoute({ tab: 'games', builtInGame: 'tanks-in-maze' });
-      window.location.hash = '#game/tanks-in-maze';
+      setRoute({ tab: 'games', builtInGame: game.id });
+      window.location.hash = `#game/${game.id}`;
       return;
     }
     setActiveExternalGame(game);
@@ -63,6 +67,13 @@ export default function App() {
     setRoute({ tab: 'games', builtInGame: null });
   }, []);
 
+  if (route.builtInGame === 'pong') {
+    return (
+      <Suspense fallback={<p role="status" className="p-6 text-slate-300">Загрузка Pong…</p>}>
+        <PongGameView key={window.location.hash} onBack={handleExitBuiltInGame} />
+      </Suspense>
+    );
+  }
   if (route.builtInGame === 'tanks-in-maze') {
     return <TanksGameView onExit={handleExitBuiltInGame} />;
   }

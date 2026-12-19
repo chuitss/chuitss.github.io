@@ -76,7 +76,7 @@ test('games: filtering and JSON import validation', () => {
   const filtered = filterGames(sample, 'змейка', 'Все');
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].id, 'g1');
-  assert.equal(DEFAULT_GAMES.length, 2);
+  assert.equal(DEFAULT_GAMES.length, 3);
   assert.equal(DEFAULT_GAMES[0].title, 'astromine');
   assert.equal(DEFAULT_GAMES[0].url, 'https://astrominee.ai.studio');
   assert.equal(DEFAULT_GAMES[0].openMode, 'tab');
@@ -87,6 +87,12 @@ test('games: filtering and JSON import validation', () => {
   assert.equal(DEFAULT_GAMES[1].url, 'https://tanki-v-labirinte.ai.studio/');
   assert.equal(extractDomainLabel(DEFAULT_GAMES[1].url), 'tanki-v-labirinte.ai.studio');
   assert.equal(extractDomainLabel('./#game/tanks-in-maze'), 'Встроенная');
+
+  const pong = DEFAULT_GAMES.find(game => game.id === 'pong');
+  assert.equal(pong?.isBuiltIn, true);
+  assert.equal(pong?.openMode, 'embed');
+  assert.equal(pong?.url, './#game/pong');
+  assert.equal(resolveHubRoute(pong!.url.slice(2), '').builtInGame, 'pong');
 
   const okImport = parseGamesImport(
     JSON.stringify([{ title: 'Platformer', url: 'https://user.github.io/jump', genre: 'Платформер' }])
@@ -555,6 +561,8 @@ test('hub: a connect invite opens transfer, but never overrides explicit navigat
   assert.equal(resolveHubRoute('#games', invite).tab, 'games');
   assert.equal(resolveHubRoute('#qr', invite).tab, 'qr');
   assert.equal(resolveHubRoute('#game/tanks-in-maze', invite).builtInGame, 'tanks-in-maze');
+  assert.deepEqual(resolveHubRoute('#game/pong?room=ABC234', invite), { tab: 'games', builtInGame: 'pong' });
+  assert.equal(resolveHubRoute('#game/pong-other', '').builtInGame, null);
 });
 
 test('qr: HTTP scheme is case-insensitive without altering the rest of the URL', () => {

@@ -1,5 +1,5 @@
 export type HubTab = 'games' | 'p2p' | 'qr';
-type BuiltInGameId = 'tanks-in-maze';
+type BuiltInGameId = 'tanks-in-maze' | 'pong';
 
 export interface RouteState {
   tab: HubTab;
@@ -8,6 +8,9 @@ export interface RouteState {
 
 export function resolveHubRoute(hash: string, search: string): RouteState {
   const rawHash = hash.replace(/^#/, '').split('?')[0].toLowerCase();
+  if (rawHash === 'game/pong') {
+    return { tab: 'games', builtInGame: 'pong' };
+  }
   if (rawHash === 'game/tanks-in-maze') {
     return { tab: 'games', builtInGame: 'tanks-in-maze' };
   }
