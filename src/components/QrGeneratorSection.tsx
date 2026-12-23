@@ -124,7 +124,7 @@ export const QrGeneratorSection: React.FC = () => {
       <div className="border-b border-white/[0.08] pb-5">
         <h1
           id="qr-heading"
-          className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
+          className="text-2xl font-semibold text-[#F3F4F3] sm:text-3xl"
           style={{ textWrap: 'balance' }}
         >
           Генератор QR-кодов
@@ -133,13 +133,13 @@ export const QrGeneratorSection: React.FC = () => {
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Data & Customization */}
-        <div className="space-y-6 rounded-xl border border-white/[0.08] bg-[#12151C] p-5 sm:p-6 lg:col-span-7">
+        <div className="space-y-6 rounded-xl border border-white/[0.11] bg-[#181B1E] p-5 sm:p-6 lg:col-span-7">
           <div>
-            <span className="mb-2 block text-xs font-medium text-[#94A3B8]">
+            <span className="mb-2 block text-xs font-medium text-[#A7ADB3]">
               Тип данных
             </span>
             <div
-              className="inline-flex flex-wrap gap-1 rounded-lg border border-white/[0.08] bg-[#090A0F] p-1"
+              className="inline-flex flex-wrap gap-1 rounded-lg border border-white/[0.08] bg-[#101214] p-1"
               role="tablist"
               aria-label="Тип содержимого QR-кода"
             >
@@ -154,8 +154,8 @@ export const QrGeneratorSection: React.FC = () => {
                     onClick={() => setMode(item.id)}
                     className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       active
-                        ? 'bg-[#4F7DF3] text-white'
-                        : 'text-[#94A3B8] hover:text-[#F8FAFC]'
+                        ? 'bg-[#A7C3FF] text-[#172131]'
+                        : 'text-[#A7ADB3] hover:text-[#F3F4F3]'
                     }`}
                   >
                     {item.label}
@@ -167,7 +167,7 @@ export const QrGeneratorSection: React.FC = () => {
 
           {mode === 'url' && (
             <div>
-              <label htmlFor="qr-url-input" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+              <label htmlFor="qr-url-input" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                 URL-адрес
               </label>
               <input
@@ -176,14 +176,14 @@ export const QrGeneratorSection: React.FC = () => {
                 value={fields.url}
                 onChange={(e) => setFields((f) => ({ ...f, url: e.target.value }))}
                 placeholder="https://example.com"
-                className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 font-mono text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+                className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 font-mono text-sm text-[#F3F4F3] placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none"
               />
             </div>
           )}
 
           {mode === 'text' && (
             <div>
-              <label htmlFor="qr-text-input" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+              <label htmlFor="qr-text-input" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                 Произвольный текст
               </label>
               <textarea
@@ -192,7 +192,7 @@ export const QrGeneratorSection: React.FC = () => {
                 value={fields.text}
                 onChange={(e) => setFields((f) => ({ ...f, text: e.target.value }))}
                 placeholder="Введите любой текст, ключ, заметку или JSON..."
-                className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+                className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none"
               />
             </div>
           )}
@@ -200,7 +200,7 @@ export const QrGeneratorSection: React.FC = () => {
           {mode === 'wifi' && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="sm:col-span-2">
-                <label htmlFor="qr-wifi-ssid" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+                <label htmlFor="qr-wifi-ssid" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                   Имя сети (SSID)
                 </label>
                 <input
@@ -209,11 +209,11 @@ export const QrGeneratorSection: React.FC = () => {
                   value={fields.wifiSsid}
                   onChange={(e) => setFields((f) => ({ ...f, wifiSsid: e.target.value }))}
                   placeholder="MyHomeWiFi"
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none"
                 />
               </div>
               <div>
-                <label htmlFor="qr-wifi-enc" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+                <label htmlFor="qr-wifi-enc" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                   Шифрование
                 </label>
                 <select
@@ -225,7 +225,7 @@ export const QrGeneratorSection: React.FC = () => {
                       wifiEncryption: e.target.value as 'WPA' | 'WEP' | 'nopass',
                     }))
                   }
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] focus:border-[#A7C3FF] focus:outline-none"
                 >
                   <option value="WPA">WPA / WPA2 / WPA3</option>
                   <option value="WEP">WEP</option>
@@ -233,7 +233,7 @@ export const QrGeneratorSection: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label htmlFor="qr-wifi-pass" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+                <label htmlFor="qr-wifi-pass" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                   Пароль
                 </label>
                 <input
@@ -243,7 +243,7 @@ export const QrGeneratorSection: React.FC = () => {
                   value={fields.wifiPassword}
                   onChange={(e) => setFields((f) => ({ ...f, wifiPassword: e.target.value }))}
                   placeholder="Пароль от сети"
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none disabled:opacity-40"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none disabled:opacity-40"
                 />
               </div>
             </div>
@@ -252,7 +252,7 @@ export const QrGeneratorSection: React.FC = () => {
           {mode === 'email' && (
             <div className="space-y-4">
               <div>
-                <label htmlFor="qr-email-addr" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+                <label htmlFor="qr-email-addr" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                   Адрес получателя
                 </label>
                 <input
@@ -261,11 +261,11 @@ export const QrGeneratorSection: React.FC = () => {
                   value={fields.emailAddress}
                   onChange={(e) => setFields((f) => ({ ...f, emailAddress: e.target.value }))}
                   placeholder="name@example.com"
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none"
                 />
               </div>
               <div>
-                <label htmlFor="qr-email-subj" className="mb-1.5 block text-sm font-medium text-[#E2E8F0]">
+                <label htmlFor="qr-email-subj" className="mb-1.5 block text-sm font-medium text-[#E5E8E8]">
                   Тема (необязательно)
                 </label>
                 <input
@@ -273,7 +273,7 @@ export const QrGeneratorSection: React.FC = () => {
                   type="text"
                   value={fields.emailSubject}
                   onChange={(e) => setFields((f) => ({ ...f, emailSubject: e.target.value }))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2.5 text-sm text-[#F8FAFC] focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2.5 text-sm text-[#F3F4F3] focus:border-[#A7C3FF] focus:outline-none"
                 />
               </div>
             </div>
@@ -281,18 +281,18 @@ export const QrGeneratorSection: React.FC = () => {
 
           {/* Styling & Technical Options */}
           <div className="space-y-4 border-t border-white/[0.08] pt-5">
-            <h2 className="text-sm font-semibold text-[#F8FAFC]">Параметры генерации</h2>
+            <h2 className="text-sm font-semibold text-[#F3F4F3]">Параметры генерации</h2>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
-                <label htmlFor="qr-size" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+                <label htmlFor="qr-size" className="mb-1.5 block text-xs font-medium text-[#A7ADB3]">
                   Размер PNG
                 </label>
                 <select
                   id="qr-size"
                   value={size}
                   onChange={(e) => setSize(Number(e.target.value))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3 py-2 text-sm text-[#F3F4F3] tabular-nums focus:border-[#A7C3FF] focus:outline-none"
                 >
                   <option value={200}>200 × 200 px</option>
                   <option value={280}>280 × 280 px</option>
@@ -302,14 +302,14 @@ export const QrGeneratorSection: React.FC = () => {
               </div>
 
               <div>
-                <label htmlFor="qr-ecl" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+                <label htmlFor="qr-ecl" className="mb-1.5 block text-xs font-medium text-[#A7ADB3]">
                   Коррекция ошибок
                 </label>
                 <select
                   id="qr-ecl"
                   value={errorLevel}
                   onChange={(e) => setErrorLevel(e.target.value as QrErrorLevel)}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3 py-2 text-sm text-[#F8FAFC] focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3 py-2 text-sm text-[#F3F4F3] focus:border-[#A7C3FF] focus:outline-none"
                 >
                   <option value="L">L (7%)</option>
                   <option value="M">M (15%)</option>
@@ -319,14 +319,14 @@ export const QrGeneratorSection: React.FC = () => {
               </div>
 
               <div>
-                <label htmlFor="qr-margin" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+                <label htmlFor="qr-margin" className="mb-1.5 block text-xs font-medium text-[#A7ADB3]">
                   Отступ (рамка)
                 </label>
                 <select
                   id="qr-margin"
                   value={margin}
                   onChange={(e) => setMargin(Number(e.target.value))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums focus:border-[#4F7DF3] focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3 py-2 text-sm text-[#F3F4F3] tabular-nums focus:border-[#A7C3FF] focus:outline-none"
                 >
                   <option value={1}>1 модуль</option>
                   <option value={2}>2 модуля</option>
@@ -337,7 +337,7 @@ export const QrGeneratorSection: React.FC = () => {
 
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-4">
-                <label className="flex items-center gap-2 text-xs text-[#CBD5E1]">
+                <label className="flex items-center gap-2 text-xs text-[#BCC4C9]">
                   <span>Цвет кода</span>
                   <input
                     type="color"
@@ -347,7 +347,7 @@ export const QrGeneratorSection: React.FC = () => {
                     className="h-8 w-10 cursor-pointer rounded border border-white/[0.12] bg-transparent p-0.5"
                   />
                 </label>
-                <label className="flex items-center gap-2 text-xs text-[#CBD5E1]">
+                <label className="flex items-center gap-2 text-xs text-[#BCC4C9]">
                   <span>Фон</span>
                   <input
                     type="color"
@@ -368,7 +368,7 @@ export const QrGeneratorSection: React.FC = () => {
                       setFgColor(preset.fg);
                       setBgColor(preset.bg);
                     }}
-                    className="rounded-md border border-white/[0.08] bg-[#090A0F] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:text-white"
+                    className="rounded-md border border-white/[0.08] bg-[#101214] px-2.5 py-1.5 text-xs text-[#BCC4C9] transition-colors hover:border-white/[0.2] hover:text-white"
                   >
                     {preset.name}
                   </button>
@@ -385,19 +385,19 @@ export const QrGeneratorSection: React.FC = () => {
         </div>
 
         {/* Right: Preview & Export */}
-        <div className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#12151C] p-5 sm:p-6 lg:col-span-5">
+        <div className="flex flex-col justify-between rounded-xl border border-white/[0.11] bg-[#181B1E] p-5 sm:p-6 lg:col-span-5">
           <div>
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-[#F8FAFC]">Предпросмотр</h2>
+              <h2 className="text-base font-semibold text-[#F3F4F3]">Предпросмотр</h2>
               {payload && (
-                <span className="font-mono text-xs text-[#94A3B8]">
+                <span className="font-mono text-xs text-[#A7ADB3]">
                   {payload.length} симв.
                 </span>
               )}
             </div>
 
             <div
-              className="flex min-h-[280px] items-center justify-center rounded-xl border border-white/[0.08] bg-[#090A0F] p-6"
+              className="flex min-h-[280px] items-center justify-center rounded-xl border border-white/[0.11] bg-[#101214] p-6"
               data-testid="qr-preview-box"
             >
               {svgMarkup && !error ? (
@@ -406,7 +406,7 @@ export const QrGeneratorSection: React.FC = () => {
                   dangerouslySetInnerHTML={{ __html: svgMarkup }}
                 />
               ) : (
-                <div className="flex flex-col items-center gap-2 text-center text-[#64748B]">
+                <div className="flex flex-col items-center gap-2 text-center text-[#858E97]">
                   <QrCode className="h-10 w-10" aria-hidden="true" />
                   <p className="text-sm" role="status">{error || (payload ? 'Создаём QR-код…' : 'Заполните данные слева')}</p>
                 </div>
@@ -414,15 +414,15 @@ export const QrGeneratorSection: React.FC = () => {
             </div>
 
             {payload && (
-              <div className="mt-4 flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#090A0F] px-3 py-2">
-                <span className="truncate font-mono text-xs text-[#94A3B8]">
+              <div className="mt-4 flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#101214] px-3 py-2">
+                <span className="truncate font-mono text-xs text-[#A7ADB3]">
                   {payload}
                 </span>
                 <button
                   type="button"
                   onClick={handleCopyPayload}
                   aria-label="Скопировать закодированные данные"
-                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#BCC4C9] hover:text-white"
                 >
                   {copiedText ? (
                     <>
@@ -448,7 +448,7 @@ export const QrGeneratorSection: React.FC = () => {
               type="button"
               disabled={!svgMarkup}
               onClick={handleDownloadPng}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#4F7DF3] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#A7C3FF] px-4 py-2.5 text-xs font-semibold text-[#172131] transition-colors hover:bg-[#D3E1FF] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
               Скачать PNG
@@ -457,7 +457,7 @@ export const QrGeneratorSection: React.FC = () => {
               type="button"
               disabled={!svgMarkup}
               onClick={handleDownloadSvg}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#090A0F] px-4 py-2.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.14] bg-[#101214] px-4 py-2.5 text-xs font-medium text-[#E5E8E8] transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
               Скачать SVG

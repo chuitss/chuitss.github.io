@@ -1,4 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { Files, Gamepad2, QrCode } from 'lucide-react';
+import { HubHero, HubMark } from './components/HubHero';
+import './hub.css';
 import { GamePlayerOverlay } from './components/GamePlayerOverlay';
 import { GamesSection } from './components/GamesSection';
 import { P2PTransferSection } from './components/P2PTransferSection';
@@ -12,11 +15,11 @@ const PongGameView = lazy(() =>
   import('./components/PongGameView').then(({ PongGameView }) => ({ default: PongGameView }))
 );
 
-const NAV_ITEMS: Array<{ id: HubTab; label: string }> = [
-  { id: 'games', label: 'Игры' },
-  { id: 'p2p', label: 'Передача файлов' },
-  { id: 'qr', label: 'QR-генератор' },
-];
+const NAV_ITEMS = [
+  { id: 'games', label: 'Игры', icon: Gamepad2 },
+  { id: 'p2p', label: 'Передача файлов', icon: Files },
+  { id: 'qr', label: 'QR-генератор', icon: QrCode },
+] as const;
 
 function parseRoute(): RouteState {
   return typeof window === 'undefined'
@@ -39,6 +42,7 @@ export default function App() {
   const navigateTab = useCallback((tab: HubTab) => {
     setActiveExternalGame(null);
     setRoute({ tab, builtInGame: null });
+    window.scrollTo({ top: 0, behavior: 'instant' });
     const targetHash = `#${tab}`;
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
@@ -79,58 +83,43 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#090A0F] text-[#F8FAFC]">
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#090A0F]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+    <div className="hub-shell">
+      <header className="hub-header">
+        <div className="hub-header-inner">
           <a
             href="#games"
-            onClick={(e) => {
-              e.preventDefault();
-              navigateTab('games');
-            }}
-            className="text-sm font-bold tracking-tight text-[#F8FAFC] transition-colors hover:text-white sm:text-lg whitespace-nowrap shrink-0"
+            onClick={(e) => { e.preventDefault(); navigateTab('games'); }}
+            className="hub-brand"
+            aria-label="chuits hub — на главную"
           >
-            chuits hub
+            <HubMark className="hub-brand-mark" />
+            <span className="hub-brand-label">chuits<span className="hub-brand-suffix">hub</span></span>
           </a>
-
-          <nav
-            aria-label="Основные разделы"
-            className="flex items-center gap-3 sm:gap-6"
-          >
+          <nav aria-label="Основные разделы" className="hub-nav">
             {NAV_ITEMS.map((item) => {
               const active = route.tab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigateTab(item.id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={`border-b-2 py-1.5 text-xs font-medium transition-colors sm:text-sm whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'border-[#4F7DF3] text-[#F8FAFC]'
-                      : 'border-transparent text-[#94A3B8] hover:text-[#F8FAFC]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
+              const Icon = item.icon;
+              return <button key={item.id} type="button" onClick={() => navigateTab(item.id)}
+                aria-current={active ? 'page' : undefined} className="hub-nav-item">
+                <Icon aria-hidden="true" /><span>{item.label}</span>
+              </button>;
             })}
           </nav>
+          <span className="hub-header-end" aria-hidden="true">chuits.ru</span>
         </div>
       </header>
-
-      <main className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 sm:py-10">
+      <main className="hub-main" id="main-content">
         {route.tab === 'games' && (
-          <GamesSection games={DEFAULT_GAMES} onPlayGame={handlePlayGame} />
+          <>
+            <HubHero />
+            <GamesSection games={DEFAULT_GAMES} onPlayGame={handlePlayGame} />
+          </>
         )}
-        {route.tab === 'p2p' && <P2PTransferSection />}
-        {route.tab === 'qr' && <QrGeneratorSection />}
+        {route.tab === 'p2p' && <div className="hub-tool-view"><P2PTransferSection /></div>}
+        {route.tab === 'qr' && <div className="hub-tool-view"><QrGeneratorSection /></div>}
       </main>
-
-      <GamePlayerOverlay
-        game={activeExternalGame}
-        onClose={() => setActiveExternalGame(null)}
-      />
+      <footer className="hub-footer"><span>chuits.ru</span></footer>
+      <GamePlayerOverlay game={activeExternalGame} onClose={() => setActiveExternalGame(null)} />
     </div>
   );
 }

@@ -2611,20 +2611,20 @@ export const P2PTransferSection: React.FC = () => {
       <div className="flex flex-col gap-3 border-b border-white/[0.08] pb-5 sm:flex-row sm:items-center sm:justify-between">
         <h1
           id="p2p-heading"
-          className="text-2xl font-semibold text-[#F8FAFC] sm:text-3xl"
+          className="text-2xl font-semibold text-[#F3F4F3] sm:text-3xl"
           style={{ textWrap: 'balance' }}
         >
           Передача файлов
         </h1>
 
-        <div className="flex items-center gap-2 text-xs text-[#94A3B8]">
+        <div className="flex items-center gap-2 text-xs text-[#A7ADB3]">
           <Wifi
             className={`h-4 w-4 ${
               networkConnected
                 ? 'text-emerald-400'
                 : brokerStatus === 'connecting'
                 ? 'text-amber-400'
-                : 'text-[#64748B]'
+                : 'text-[#858E97]'
             }`}
             aria-hidden="true"
           />
@@ -2644,18 +2644,18 @@ export const P2PTransferSection: React.FC = () => {
           role="alertdialog"
           aria-labelledby="incoming-title"
           aria-describedby="incoming-desc"
-          className="rounded-xl border border-[#4F7DF3]/50 bg-[#161B28] p-5"
+          className="rounded-xl border border-[#A7C3FF]/50 bg-[#212830] p-5"
         >
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
-              <p id="incoming-title" className="text-base font-semibold text-[#F8FAFC]">
+              <p id="incoming-title" className="text-base font-semibold text-[#F3F4F3]">
                 Входящий запрос передачи от «{incomingRequest.fromName}»
               </p>
-              <p id="incoming-desc" className="text-sm text-[#CBD5E1] tabular-nums">
+              <p id="incoming-desc" className="text-sm text-[#BCC4C9] tabular-nums">
                 Файлов: {incomingRequest.files.length} · Общий размер:{' '}
                 {formatBytes(incomingRequest.totalSize)}
               </p>
-              <p className="text-xs text-[#94A3B8]">
+              <p className="text-xs text-[#A7ADB3]">
                 {incomingRequest.files.map((f) => f.name).join(', ')}
               </p>
             </div>
@@ -2664,7 +2664,7 @@ export const P2PTransferSection: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDeclineIncoming}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#090A0F] px-4 py-2 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#101214] px-4 py-2 text-xs font-medium text-[#E5E8E8] transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0"
               >
                 <X className="h-3.5 w-3.5" />
                 Отклонить
@@ -2683,11 +2683,11 @@ export const P2PTransferSection: React.FC = () => {
       )}
 
       {/* Identity & 1-Step Direct Pairing */}
-      <div className="grid grid-cols-1 gap-4 rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 rounded-xl border border-white/[0.11] bg-[#181B1E] p-5 lg:grid-cols-12">
         <div className="lg:col-span-6">
           <label
             htmlFor="p2p-device-name"
-            className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
+            className="mb-1.5 block text-xs font-medium text-[#A7ADB3]"
           >
             Имя этого устройства ({platform})
           </label>
@@ -2697,7 +2697,7 @@ export const P2PTransferSection: React.FC = () => {
             value={deviceName}
             onChange={(e) => setDeviceName(e.target.value)}
             maxLength={32}
-            className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 text-sm text-[#F8FAFC] focus:border-[#4F7DF3] focus:outline-none"
+            className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2 text-sm text-[#F3F4F3] focus:border-[#A7C3FF] focus:outline-none"
           />
         </div>
 
@@ -2706,7 +2706,7 @@ export const P2PTransferSection: React.FC = () => {
           <div className="flex-1">
             <label
               htmlFor="p2p-direct-code"
-              className="mb-1.5 block text-xs font-medium text-[#94A3B8]"
+              className="mb-1.5 block text-xs font-medium text-[#A7ADB3]"
             >
               Подключиться по коду
             </label>
@@ -2717,27 +2717,27 @@ export const P2PTransferSection: React.FC = () => {
               value={connectCodeInput}
               onChange={(e) => setConnectCodeInput(sanitizeShortCode(e.target.value))}
               placeholder="4-значный код"
-              className="w-full rounded-lg border border-white/[0.1] bg-[#090A0F] px-3.5 py-2 font-mono text-sm text-[#F8FAFC] placeholder:font-sans placeholder:text-[#64748B] focus:border-[#4F7DF3] focus:outline-none"
+              className="w-full rounded-lg border border-white/[0.14] bg-[#101214] px-3.5 py-2 font-mono text-sm text-[#F3F4F3] placeholder:font-sans placeholder:text-[#858E97] focus:border-[#A7C3FF] focus:outline-none"
             />
           </div>
           <button
             type="submit"
             disabled={connectCodeInput.length < 4}
-            className="rounded-lg bg-[#4F7DF3] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#3D6AE0] disabled:opacity-40 whitespace-nowrap shrink-0"
+            className="rounded-lg bg-[#A7C3FF] px-4 py-2 text-sm font-medium text-[#172131] transition-colors hover:bg-[#D3E1FF] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             Подключить
           </button>
         </form>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3 lg:col-span-12">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#A7ADB3]">
             <span>
-              Код этого устройства: <strong className="font-mono text-sm text-[#F8FAFC]">{shortCode}</strong>
+              Код этого устройства: <strong className="font-mono text-sm text-[#F3F4F3]">{shortCode}</strong>
             </span>
             <button
               type="button"
               onClick={() => setShowQrBox((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#090A0F] px-2.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06]"
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-[#101214] px-2.5 py-1.5 text-xs font-medium text-[#E5E8E8] transition-colors hover:bg-white/[0.06]"
             >
               <QrCode className="h-3.5 w-3.5" />
               {showQrBox ? 'Скрыть QR' : 'QR для телефона'}
@@ -2745,7 +2745,7 @@ export const P2PTransferSection: React.FC = () => {
             <button
               type="button"
               onClick={handleCopyConnectLink}
-              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#090A0F] px-2.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06]"
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-[#101214] px-2.5 py-1.5 text-xs font-medium text-[#E5E8E8] transition-colors hover:bg-white/[0.06]"
             >
               {copiedLink ? (
                 <>
@@ -2769,7 +2769,7 @@ export const P2PTransferSection: React.FC = () => {
                   ? 'text-rose-400'
                   : connectFeedback.type === 'success'
                   ? 'text-emerald-400'
-                  : 'text-[#94A3B8]'
+                  : 'text-[#A7ADB3]'
               }`}
             >
               {connectFeedback.text}
@@ -2778,12 +2778,12 @@ export const P2PTransferSection: React.FC = () => {
         </div>
 
         {showQrBox && connectQrSvg && (
-          <div className="flex flex-col items-center gap-4 rounded-lg border border-white/[0.08] bg-[#090A0F] p-4 sm:flex-row lg:col-span-12">
+          <div className="flex flex-col items-center gap-4 rounded-lg border border-white/[0.08] bg-[#101214] p-4 sm:flex-row lg:col-span-12">
             <div
               className="h-32 w-32 shrink-0 overflow-hidden rounded-lg bg-white p-1"
               dangerouslySetInnerHTML={{ __html: connectQrSvg }}
             />
-            <p className="text-center text-sm font-medium text-[#F8FAFC] sm:text-left">
+            <p className="text-center text-sm font-medium text-[#F3F4F3] sm:text-left">
               Отсканируйте камерой телефона для подключения в 1 шаг
             </p>
           </div>
@@ -2793,9 +2793,9 @@ export const P2PTransferSection: React.FC = () => {
       {/* Main 2-column Workspace: Device List + File Dropzone */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Devices */}
-        <div className="rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:col-span-5">
+        <div className="rounded-xl border border-white/[0.11] bg-[#181B1E] p-5 lg:col-span-5">
           <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-base font-semibold text-[#F8FAFC] tabular-nums">
+            <h2 className="text-base font-semibold text-[#F3F4F3] tabular-nums">
               Доступные устройства ({peers.length})
             </h2>
             <button
@@ -2807,15 +2807,15 @@ export const P2PTransferSection: React.FC = () => {
                 directClientRef.current?.ensureConnected();
               }}
               aria-label="Обновить список устройств"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] text-[#A7ADB3] transition-colors hover:bg-white/[0.06] hover:text-white"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
           </div>
 
           {peers.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#090A0F]/60 px-4 py-10 text-center">
-              <p className="text-sm font-medium text-[#CBD5E1]">
+            <div className="rounded-lg border border-dashed border-white/[0.14] bg-[#101214]/60 px-4 py-10 text-center">
+              <p className="text-sm font-medium text-[#BCC4C9]">
                 Устройства пока не обнаружены
               </p>
             </div>
@@ -2834,21 +2834,21 @@ export const P2PTransferSection: React.FC = () => {
                     onClick={() => setSelectedPeerId(peer.id)}
                     className={`flex w-full items-center justify-between rounded-lg border px-3.5 py-3 text-left transition-colors ${
                       isSelected
-                        ? 'border-[#4F7DF3] bg-[#4F7DF3]/10'
-                        : 'border-white/[0.08] bg-[#090A0F] hover:border-white/[0.18]'
+                        ? 'border-[#A7C3FF] bg-[#A7C3FF]/10'
+                        : 'border-white/[0.08] bg-[#101214] hover:border-white/[0.18]'
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-3">
                       {isMobile ? (
-                        <Smartphone className="h-4 w-4 shrink-0 text-[#94A3B8]" aria-hidden="true" />
+                        <Smartphone className="h-4 w-4 shrink-0 text-[#A7ADB3]" aria-hidden="true" />
                       ) : (
-                        <Laptop className="h-4 w-4 shrink-0 text-[#94A3B8]" aria-hidden="true" />
+                        <Laptop className="h-4 w-4 shrink-0 text-[#A7ADB3]" aria-hidden="true" />
                       )}
                       <div className="min-w-0">
-                        <p className="truncate text-sm font-medium text-[#F8FAFC]">
+                        <p className="truncate text-sm font-medium text-[#F3F4F3]">
                           {peer.name}
                         </p>
-                        <p className="text-xs text-[#94A3B8]">
+                        <p className="text-xs text-[#A7ADB3]">
                           {peer.platform}
                           {peer.shortCode ? ` · #${peer.shortCode}` : ''} ·{' '}
                           {isDirect
@@ -2859,7 +2859,7 @@ export const P2PTransferSection: React.FC = () => {
                         </p>
                       </div>
                     </div>
-                    <span className="ml-2 text-xs font-medium text-[#4F7DF3] shrink-0">
+                    <span className="ml-2 text-xs font-medium text-[#A7C3FF] shrink-0">
                       {isSelected ? 'Выбрано' : 'Выбрать'}
                     </span>
                   </button>
@@ -2870,9 +2870,9 @@ export const P2PTransferSection: React.FC = () => {
         </div>
 
         {/* Right: File Picker & Send Action */}
-        <div className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:col-span-7">
+        <div className="flex flex-col justify-between rounded-xl border border-white/[0.11] bg-[#181B1E] p-5 lg:col-span-7">
           <div>
-            <h2 className="mb-3 text-base font-semibold text-[#F8FAFC]">
+            <h2 className="mb-3 text-base font-semibold text-[#F3F4F3]">
               Файлы к отправке
             </h2>
 
@@ -2901,18 +2901,18 @@ export const P2PTransferSection: React.FC = () => {
               }}
               className={`flex flex-col items-center justify-center rounded-lg border border-dashed px-4 py-8 text-center transition-colors ${
                 isDragging
-                  ? 'border-[#4F7DF3] bg-[#4F7DF3]/10'
-                  : 'border-white/[0.14] bg-[#090A0F]/60'
+                  ? 'border-[#A7C3FF] bg-[#A7C3FF]/10'
+                  : 'border-white/[0.14] bg-[#101214]/60'
               }`}
             >
-              <UploadCloud className="mb-2.5 h-7 w-7 text-[#64748B]" aria-hidden="true" />
-              <p className="text-sm text-[#E2E8F0]">
+              <UploadCloud className="mb-2.5 h-7 w-7 text-[#858E97]" aria-hidden="true" />
+              <p className="text-sm text-[#E5E8E8]">
                 Перетащите файлы сюда или выберите с устройства
               </p>
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="mt-3 rounded-lg border border-white/[0.12] bg-[#12151C] px-4 py-2 text-xs font-medium text-[#F8FAFC] transition-colors hover:bg-white/[0.06]"
+                className="mt-3 rounded-lg border border-white/[0.12] bg-[#181B1E] px-4 py-2 text-xs font-medium text-[#F3F4F3] transition-colors hover:bg-white/[0.06]"
               >
                 Выбрать файлы
               </button>
@@ -2923,12 +2923,12 @@ export const P2PTransferSection: React.FC = () => {
                 {selectedFiles.map((file, idx) => (
                   <li
                     key={`${file.name}-${idx}`}
-                    className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#090A0F] px-3 py-2 text-sm"
+                    className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#101214] px-3 py-2 text-sm"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <FileIcon className="h-4 w-4 shrink-0 text-[#64748B]" aria-hidden="true" />
-                      <span className="truncate text-[#E2E8F0]">{file.name}</span>
-                      <span className="shrink-0 font-mono text-xs text-[#64748B]">
+                      <FileIcon className="h-4 w-4 shrink-0 text-[#858E97]" aria-hidden="true" />
+                      <span className="truncate text-[#E5E8E8]">{file.name}</span>
+                      <span className="shrink-0 font-mono text-xs text-[#858E97]">
                         {formatBytes(file.size)}
                       </span>
                     </div>
@@ -2938,7 +2938,7 @@ export const P2PTransferSection: React.FC = () => {
                         setSelectedFiles((prev) => prev.filter((_, i) => i !== idx))
                       }
                       aria-label={`Убрать файл '${file.name}'`}
-                      className="ml-2 inline-flex h-7 w-7 items-center justify-center rounded text-[#64748B] hover:text-rose-400"
+                      className="ml-2 inline-flex h-7 w-7 items-center justify-center rounded text-[#858E97] hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -2949,7 +2949,7 @@ export const P2PTransferSection: React.FC = () => {
           </div>
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-4">
-            <p className="text-xs text-[#94A3B8] tabular-nums">
+            <p className="text-xs text-[#A7ADB3] tabular-nums">
               {selectedFiles.length > 0
                 ? `Выбрано файлов: ${selectedFiles.length} · ${formatBytes(totalSelectedBytes)}`
                 : 'Сначала выберите файлы и получателя слева'}
@@ -2958,7 +2958,7 @@ export const P2PTransferSection: React.FC = () => {
               type="button"
               disabled={!selectedPeerId || selectedFiles.length === 0}
               onClick={handleSendTransferRequest}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#4F7DF3] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#3D6AE0] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#A7C3FF] px-5 py-2.5 text-xs font-semibold text-[#172131] transition-colors hover:bg-[#D3E1FF] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <Send className="h-3.5 w-3.5" />
               Отправить запрос
@@ -2969,8 +2969,8 @@ export const P2PTransferSection: React.FC = () => {
 
       {/* Transfers History & Progress */}
       {transfers.length > 0 && (
-        <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#12151C] p-5">
-          <h2 className="text-base font-semibold text-[#F8FAFC]">
+        <div className="space-y-3 rounded-xl border border-white/[0.11] bg-[#181B1E] p-5">
+          <h2 className="text-base font-semibold text-[#F3F4F3]">
             Активные и завершённые передачи
           </h2>
           <div className="space-y-3">
@@ -2984,15 +2984,15 @@ export const P2PTransferSection: React.FC = () => {
               return (
                 <div
                   key={tr.id}
-                  className="rounded-lg border border-white/[0.08] bg-[#090A0F] p-4"
+                  className="rounded-lg border border-white/[0.08] bg-[#101214] p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-sm font-medium text-[#F8FAFC]">
+                      <p className="text-sm font-medium text-[#F3F4F3]">
                         {tr.direction === 'send' ? 'Отправка → ' : 'Приём ← '}
                         {tr.peerName}
                       </p>
-                      <p className="text-xs text-[#94A3B8] tabular-nums">
+                      <p className="text-xs text-[#A7ADB3] tabular-nums">
                         {tr.files.map((f) => f.name).join(', ')} · {formatBytes(tr.totalSize)}
                         {tr.routeLabel ? ` · ${tr.routeLabel}` : ''}
                       </p>
@@ -3003,10 +3003,10 @@ export const P2PTransferSection: React.FC = () => {
                         <span className="text-amber-400">Ожидание подтверждения...</span>
                       )}
                       {tr.status === 'connecting' && (
-                        <span className="text-[#4F7DF3]">Установка канала...</span>
+                        <span className="text-[#A7C3FF]">Установка канала...</span>
                       )}
                       {tr.status === 'transferring' && (
-                        <span className="font-mono text-[#E2E8F0]">
+                        <span className="font-mono text-[#E5E8E8]">
                           {pct}% · {formatSpeed(tr.speedBps)}
                         </span>
                       )}
@@ -3020,7 +3020,7 @@ export const P2PTransferSection: React.FC = () => {
                         <span className="text-rose-400">Отклонено получателем</span>
                       )}
                       {tr.status === 'cancelled' && (
-                        <span className="text-[#94A3B8]">Отменено</span>
+                        <span className="text-[#A7ADB3]">Отменено</span>
                       )}
                       {tr.status === 'error' && (
                         <span className="text-rose-400">{tr.errorMessage || 'Ошибка'}</span>
@@ -3038,7 +3038,7 @@ export const P2PTransferSection: React.FC = () => {
                             ? 'bg-emerald-500'
                             : tr.status === 'verifying'
                               ? 'bg-amber-400'
-                              : 'bg-[#4F7DF3]'
+                              : 'bg-[#A7C3FF]'
                         }`}
                         style={{ width: `${tr.status === 'verifying' ? 100 : pct}%` }}
                       />
@@ -3054,7 +3054,7 @@ export const P2PTransferSection: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleCancelTransfer(tr.id)}
-                          className="text-xs text-[#94A3B8] hover:text-white"
+                          className="text-xs text-[#A7ADB3] hover:text-white"
                         >
                           {tr.status === 'awaiting-confirmation'
                             ? 'Отменить запрос'
